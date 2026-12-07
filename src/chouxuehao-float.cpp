@@ -113,11 +113,33 @@ static std::map<std::wstring, std::set<int> > g_drawnBySubject;  /* 各科目当
 static DWORD       g_lastFrame     = 0;       /* 粒子动画 dt 用 */
 static bool        g_big           = false;   /* 是否处于抽奖大窗 */
 
+/* V3.1.0 使用偏好：某些科目上课时把浮窗收成屏幕边缘的 ">" 把手。
+   g_collapsed        当前是否处于收起态（只画把手）
+   g_collapseForced   本节内用户点开过把手，强制保持展开，到下一节自动失效
+   g_collapsePeriod   强制展开所绑定的节次（用它判断是否换节） */
+static bool        g_collapsed       = false;
+static bool        g_collapseForced  = false;
+static int         g_collapsePeriod  = -1;
+/* 用户在右键菜单里手动点了「收起浮窗」：跨节保持收起，直到手动展开或重启。
+   优先级高于按科目的自动判定（自动判定见 RefreshCollapse）。 */
+static bool        g_manualCollapsed = false;
+/* 收起前的球位置（球心屏幕坐标 + 窗口 Y），展开时回到这里。
+   收起时窗口会被平移到屏幕边缘，g_winX 是"边缘态"，所以必须另存原位。 */
+static int         g_ballScreenX = 0;   /* 收起前球心屏幕 X */
+static int         g_expandWinY  = 0;   /* 收起前窗口 Y */
+
 /* 抽奖粒子 */
 struct Confetti { float x, y, vx, vy, rot, vr, s; BYTE r, g, b; };
 struct Burst   { float x, y, t0; BYTE r, g, b; };
 static std::vector<Confetti> g_conf;
 static std::vector<Burst>    g_bursts;
+
+/* 抽签后焦点归还：记住点球前的前台窗口（PPT / 希沃等），抽完把焦点还给它。
+   g_focusRestore 仅记录"外部程序窗口"，自身窗口/管理窗/输入框一律不记。
+   g_lastExternalFg 是持续维护的"最近一次外部前台窗口"后备：万一某些 Windows
+   版本在点球瞬间已把浮窗提为前台，点球时取不到外部窗口，就用这个后备。 */
+static HWND        g_focusRestore   = NULL;
+static HWND        g_lastExternalFg = NULL;
 
 static int         g_winX = 0, g_winY = 0;
 static int         g_winXSave = 0, g_winYSave = 0;   /* 抽奖大窗前的浮窗位置 */
@@ -240,8 +262,56 @@ static void UpdateFlip()
     ClampPos();
 }
 
+/* 收起态把手：以球心为中心的一个竖条药丸，贴着球那一侧的屏幕边缘。
+   收起时只画这个把手，点它就把整颗球（本节）放出来。 */
+#define L_HANDLE_W   30
+#define L_HANDLE_H   84
+static void HandleRect(float &x, float &y, float &w, float &h)
+{
+    float cx = (float)S(BallCX());
+    float cy = S(BallCY());
+    w = S((float)L_HANDLE_W);
+    h = S((float)L_HANDLE_H);
+    x = cx - w / 2.0f;
+    y = cy - h / 2.0f;
+}
+static bool HitHandle(int x, int y)
+{
+    float hx, hy, hw, hh;
+    HandleRect(hx, hy, hw, hh);
+    return x >= hx - S(2) && x <= hx + hw + S(2) &&
+           y >= hy - S(2) && y <= hy + hh + S(2);
+}
+
+/* 进入收起态：记下球此刻的屏幕位置，再把把手平移、吸附到就近的屏幕左右边缘。
+   窗口本体是 layered 透明的，收起时大部分可以伸出屏外，只要把手中心贴边即可。 */
+static void SnapHandleToEdge()
+{
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int cx = g_winX + S(BallCX());        /* 球心当前屏幕 X（改 flip 前取值） */
+    g_ballScreenX = cx;                   /* 记住原位，展开时回来 */
+    g_expandWinY  = g_winY;
+
+    bool toRight = (cx > vx + vw / 2);    /* 就近贴边：过中线贴右，否则贴左 */
+    g_flip = toRight;                     /* 贴右->球在窗口右侧->箭头朝左指屏内 */
+    int halfW = S((float)L_HANDLE_W) / 2;
+    int edge  = toRight ? (vx + vw - halfW - S(2.0f))
+                        : (vx + halfW + S(2.0f));
+    g_winX = edge - S(BallCX());          /* 平移窗口使把手中心正好落在边缘 */
+}
+
+/* 退出收起态：球回到收起前的屏幕位置（flip 已在拖动中可能变化，用球心屏幕 X 还原） */
+static void RestoreBallFromEdge()
+{
+    g_winX = g_ballScreenX - S(BallCX());
+    g_winY = g_expandWinY;
+    ClampPos();
+}
+
 static bool HitBall(int x, int y)
 {
+    if (g_collapsed) return HitHandle(x, y);   /* 收起态：可点区域就是把手 */
     float cx = (float)S(BallCX());
     float cy = S(BallCY());
     float r  = S((float)L_BALL) / 2.0f - S(3.0f);
@@ -271,6 +341,7 @@ static void PanelFullRect(float &x, float &y, float &w, float &h)
 
 static bool HitPanel(int x, int y)
 {
+    if (g_collapsed) return false;             /* 收起态没有面板 */
     if (g_progress <= 0.02) return false;
     float px, py, pw, ph;
     PanelFullRect(px, py, pw, ph);
@@ -331,6 +402,54 @@ static void DrawBall(Graphics &g)
         RectF arcR(cx - sr, cy - sr, sr * 2, sr * 2);
         g.DrawArc(&sp, arcR, g_spin * 57.29578f, 96.0f);
     }
+}
+
+/* V3.1.0 收起态：屏幕边缘一枚细长药丸 + ">" 箭头，点它把整颗球放出来。
+   颜色沿用球的蓝紫渐变，视觉上是「同一颗球缩到只剩一条边」。 */
+static void DrawHandle(Graphics &g)
+{
+    float hx, hy, hw, hh;
+    HandleRect(hx, hy, hw, hh);
+    RectF r(hx, hy, hw, hh);
+    int cnt = 1;
+
+    /* 柔和投影 */
+    GraphicsPath sp;
+    RectF sh = r;
+    sh.Inflate(S(3.0f), S(3.0f));
+    sh.Offset(0.0f, S(2.5f));
+    sp.AddRectangle(sh);
+    PathGradientBrush spb(&sp);
+    spb.SetCenterColor(Color(90, 12, 20, 52));
+    Color se[] = { Color(0, 12, 20, 52) };
+    spb.SetSurroundColors(se, &cnt);
+    g.FillPath(&spb, &sp);
+
+    /* 药丸主体：与球同款双色渐变 */
+    GraphicsPath body;
+    GetRoundRect(body, r, hw / 2.0f);
+    PathGradientBrush pgb(&body);
+    pgb.SetCenterPoint(PointF(g_flip ? r.GetRight() : r.GetLeft(),
+                              r.GetTop() + hh / 2.0f));
+    pgb.SetCenterColor(Color(255, 118, 162, 255));
+    Color sc[] = { Color(255, 56, 102, 214) };
+    pgb.SetSurroundColors(sc, &cnt);
+    g.FillPath(&pgb, &body);
+
+    Pen rim(Color(60, 255, 255, 255), S(1.0f));
+    g.DrawPath(&rim, &body);
+
+    /* 箭头：球在右侧(g_flip)则 "<" 朝屏内(左)，在左侧则 ">" 朝屏内(右)。
+       含义都是「点我展开，球往屏幕中间来」。 */
+    Pen arrow(Color(235, 255, 255, 255), S(3.2f));
+    arrow.SetStartCap(LineCapRound);
+    arrow.SetEndCap(LineCapRound);
+    float mx = hx + hw / 2.0f, my = hy + hh / 2.0f;
+    float tip = g_flip ? (mx - S(4.0f)) : (mx + S(4.0f));
+    float tail = g_flip ? (mx + S(3.0f)) : (mx - S(3.0f));
+    float arm = S(9.0f);
+    g.DrawLine(&arrow, tail, my - arm, tip, my);
+    g.DrawLine(&arrow, tail, my + arm, tip, my);
 }
 
 /* 面板右上角的「叉叉」关闭按钮 */
@@ -905,8 +1024,9 @@ static void Render()
         g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         g.Clear(Color(0, 0, 0, 0));
 
-        if (g_lotteryAnim) DrawLottery(g);
-        else               { DrawBall(g); DrawPanel(g); DrawStrip(g); }
+        if (g_lotteryAnim)      DrawLottery(g);
+        else if (g_collapsed)   DrawHandle(g);      /* V3.1.0 收起态：只画边缘把手 */
+        else                    { DrawBall(g); DrawPanel(g); DrawStrip(g); }
         g.Flush(FlushIntentionSync);
     }
 
@@ -1002,9 +1122,21 @@ static void ClampPos()
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-    /* 横向：窗口整体在屏内即可（球贴窗口一侧，因此左右都能到屏幕边缘） */
-    if (g_winX < vx) g_winX = vx;
-    if (g_winX > vx + vw - g_W) g_winX = vx + vw - g_W;
+    if (g_collapsed) {
+        /* 收起态：窗口大部分是透明的、允许伸出屏外，只约束把手中心贴屏幕边缘。
+           这样把手真正贴边，而不是浮在球原来的（可能在屏幕中间的）位置。 */
+        int halfW = S((float)L_HANDLE_W) / 2;
+        int cx = g_winX + S(BallCX());     /* 把手中心屏幕 X */
+        int lo = vx + halfW + S(2.0f);
+        int hi = vx + vw - halfW - S(2.0f);
+        if (cx < lo) cx = lo;
+        if (cx > hi) cx = hi;
+        g_winX = cx - S(BallCX());
+    } else {
+        /* 展开态：窗口整体在屏内即可（球贴窗口一侧，因此左右都能到屏幕边缘） */
+        if (g_winX < vx) g_winX = vx;
+        if (g_winX > vx + vw - g_W) g_winX = vx + vw - g_W;
+    }
 
     /* 纵向以球为准：球可贴屏幕上缘（上方留 4px 呼吸），状态条不能出下缘。
        球贴近顶部时窗口会有一部分伸到屏幕上方（透明区域，无影响）。 */
@@ -1064,15 +1196,126 @@ static void RefreshSubject()
     g_specialActive = (g_data.specialDay > 0) || IsSundayAfternoon();
 }
 
+/* ---------------------------------------------------------------------
+   点球抽签后的焦点归还
+   背景：浮窗是 topmost + layered 的置顶工具窗，Windows 在点球/SetCapture 时
+   仍可能把它提升为前台窗口，导致希沃白板退出书写/批注、PPT 放映失去键盘控制。
+   做法：点球那一刻记下前台的"外部程序窗口"（PPT / 希沃等），用 PostMessage
+   异步把焦点还给它。异步是为了避开鼠标消息处理期间 SetForegroundWindow 被系统
+   忽略（前台锁定）；归还时用 AttachThreadInput 附加到前台线程，可靠切换。
+   自己人（浮窗 / 管理窗 / 停留时间输入框）一律不作为归还目标。
+   --------------------------------------------------------------------- */
+#define WM_RESTORE_FOCUS (WM_APP + 0x51)
+
+static bool IsOwnWindowForFocus(HWND h)
+{
+    if (!h) return true;
+    if (h == g_hwnd || h == g_timeDlg) return true;
+    HWND adm = Admin_Hwnd();
+    if (adm && (h == adm || IsChild(adm, h))) return true;
+    return false;
+}
+
+/* 持续记录"最近一次外部前台窗口"（OnFrame 每帧调用）。
+   只在当前前台不是自己人时更新，这样点球瞬间浮窗即使被提为前台，
+   这里仍保留着点球前那个 PPT / 希沃窗口。 */
+static void TrackExternalForeground()
+{
+    HWND fg = GetForegroundWindow();
+    if (IsOwnWindowForFocus(fg)) return;
+    if (IsWindow(fg)) g_lastExternalFg = fg;
+}
+
+/* 点球时记录当时的前台外部窗口；取不到则用后备缓存 */
+static void CaptureFocusOnBallDown()
+{
+    HWND fg = GetForegroundWindow();
+    if (!IsOwnWindowForFocus(fg) && IsWindow(fg)) {
+        g_focusRestore = fg;
+    } else if (IsWindow(g_lastExternalFg)) {
+        g_focusRestore = g_lastExternalFg;
+    }
+}
+
+/* 把焦点还给它。不改变 z-order（浮窗仍是 topmost，结果照常显示在其上） */
+static void RestoreFocusAfterDraw()
+{
+    HWND h = g_focusRestore;
+    g_focusRestore = NULL;
+    if (!h || !IsWindow(h) || IsIconic(h)) return;
+    HWND fg = GetForegroundWindow();
+    if (fg == h) return;                       /* 焦点本就在它上面，不必动 */
+
+    DWORD curTid = GetCurrentThreadId();
+    DWORD fgTid  = GetWindowThreadProcessId(fg ? fg : h, NULL);
+    bool attached = false;
+    if (fgTid && fgTid != curTid)
+        attached = (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+    SetForegroundWindow(h);
+    if (attached)
+        AttachThreadInput(curTid, fgTid, FALSE);
+}
+
+/* V3.1.0 使用偏好：按科目决定浮窗收起为边缘把手，还是自动展开整颗球。
+   规则（已与用户确认）：
+     - 按科目命中隐藏名单 → 收起；否则正常展开；
+     - 本节内手动点开把手 → 强制展开，到下一节自动失效、重新判定；
+     - 抽奖大窗期间不自动收起（动画自己管窗口）。
+   返回 true 表示状态变化、调用方需要 Render。 */
+static bool RefreshCollapse()
+{
+    if (g_lotteryAnim || g_big) return false;
+
+    /* 换节：本节手动展开的强制标记作废，下一节按偏好重新判定。
+       （手动收起 g_manualCollapsed 不随换节失效，直到手动展开或重启。） */
+    if (g_collapsePeriod != g_curPeriod) {
+        g_collapsePeriod = g_curPeriod;
+        g_collapseForced = false;
+    }
+
+    bool want = g_manualCollapsed ||
+                (SubjectIsHidden(g_curSubject) && !g_collapseForced);
+    if (want == g_collapsed) return false;
+
+    if (want) {
+        /* 收起：记住球原位，把手吸附到就近屏幕边缘；结果面板一并撤掉 */
+        SnapHandleToEdge();
+        g_drawing  = false;
+        g_result   = -1;
+        g_target   = 0;
+        g_progress = 0.0;
+        g_animDur  = 0;
+    } else {
+        /* 展开：球回到收起前的屏幕位置 */
+        RestoreBallFromEdge();
+    }
+    g_collapsed = want;
+    return true;
+}
+
+/* 点把手 / 右键菜单抽签：本节强制把整颗球放出来 */
+static void OpenCollapsedForThisPeriod()
+{
+    if (g_collapsed) RestoreBallFromEdge();   /* 球从边缘回到收起前的位置 */
+    g_collapsed       = false;
+    g_collapseForced  = true;      /* 本节内不再被按科目的自动判定收起 */
+    g_collapsePeriod  = g_curPeriod;
+    g_manualCollapsed = false;     /* 手动展开 = 取消手动收起 */
+}
+
 static void StartDraw()
 {
     if (g_drawing || g_lotteryAnim) return;
+    if (g_collapsed) OpenCollapsedForThisPeriod();   /* 收起态下抽签先展开整颗球 */
     UpdateFlip();                  /* 按球当前位置确定面板往哪边弹 */
     RefreshSubject();              /* 抽之前再确认一次当前科目（随机种子在 DrawStudent 内播种） */
     g_drawing   = true;
     g_result    = -1;
     SetPanelTarget(1);
     g_drawStart = GetTickCount();
+    /* 异步归还焦点给点球前的前台程序（PPT / 希沃），让自己不再占着焦点。
+       异步：等当前鼠标消息处理完再设前台，避开 Windows 前台锁定导致的忽略。 */
+    PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
 }
 
 static void FinishDraw()
@@ -1121,6 +1364,7 @@ static void KeepOnTop()
    --------------------------------------------------------------------- */
 static void OnFrame()
 {
+    TrackExternalForeground();   /* 维护"最近外部前台窗口"，供抽签后焦点归还兜底 */
     KeepOnTop();          /* 先重申一次置顶，防止被希沃等置顶窗口盖住 */
     Admin_Tick();         /* 管理界面的「Ctrl+滚轮缩放」延迟合并，到点才重建 */
 
@@ -1145,6 +1389,8 @@ static void OnFrame()
         if (key != g_stripKey) { g_stripKey = key; changed = true; }
         if (oldSub != g_curSubject || oldPer != g_curPeriod) changed = true;
     }
+    /* 使用偏好：偏好页改了隐藏科目、或跨了节次都会在这里被感知到并即时重绘 */
+    if (RefreshCollapse()) changed = true;
     if (g_animDur > 0) {
         DWORD e = GetTickCount() - g_animStart;
         double t = (double)e / (double)g_animDur;
@@ -1352,6 +1598,10 @@ static void ShowMenu()
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"再抽一次");
     AppendMenuW(menu, MF_STRING, 2, L"收起面板");
+    /* V3.1.0 手动收起/展开：收起后浮窗变成屏幕边缘的「>」把手，
+       点把手或再用本菜单即可展开。手动收起跨节保持，直到手动展开或重启。 */
+    if (!g_collapsed) AppendMenuW(menu, MF_STRING, 330, L"收起浮窗（贴到屏幕边）");
+    else              AppendMenuW(menu, MF_STRING, 331, L"展开浮窗");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
     /* 面板停留时间：自由输入，无需登录，改完立即生效并记住 */
@@ -1417,6 +1667,15 @@ static void ShowMenu()
     } else if (cmd == 2) {
         if (g_lotteryAnim) ExitLottery();
         ClosePanel();
+    } else if (cmd == 330) {
+        /* 手动收起：把手贴到就近屏幕边缘；跨节保持，直到手动展开或重启 */
+        g_manualCollapsed = true;
+        if (RefreshCollapse()) Render();
+    } else if (cmd == 331) {
+        /* 手动展开：球回到收起前的位置，本节内不再被自动收起 */
+        g_manualCollapsed = false;
+        OpenCollapsedForThisPeriod();
+        Render();
     } else if (cmd == 3) {
         Admin_Open(g_hwnd);
     } else if (cmd == 4) {
@@ -1492,6 +1751,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     switch (msg) {
+    /* 点球抽签后异步归还焦点：把前台还给 PPT / 希沃 */
+    case WM_RESTORE_FOCUS:
+        RestoreFocusAfterDraw();
+        return 0;
+
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
         if (g_lotteryAnim) { g_mouseDown = false; return 0; }  /* 抽奖动画中忽略点击 */
@@ -1502,6 +1766,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_pressWrong = g_downPanel && HitWrong(x, y);
         g_pressClose = g_downPanel && HitClose(x, y);
         if (g_pressWrong || g_pressClose) Render();   /* 立即画出按下效果 */
+        if (g_downBall) CaptureFocusOnBallDown();     /* 记住点球前的前台程序，抽完归还焦点 */
         GetCursorPos(&g_ptDown);
         g_winStartX = g_winX;
         g_winStartY = g_winY;
@@ -1541,8 +1806,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             bool click = !g_dragging;   /* 位移未超过阈值即视为点击 */
             if (click) {
                 if (g_downBall) {
-                    /* 球：始终只抽签。重复/抖动事件会被 g_drawing 挡掉，不会把面板关掉 */
-                    StartDraw();
+                    if (g_collapsed) {
+                        /* 收起态把手：点它只把整颗球放出来（本节有效），不抽签 */
+                        OpenCollapsedForThisPeriod();
+                        Render();
+                    } else {
+                        /* 球：始终只抽签。重复/抖动事件会被 g_drawing 挡掉，不会把面板关掉 */
+                        StartDraw();
+                    }
                 } else if (g_downPanel) {
                     if (HitClose(x, y)) {
                         ClosePanel();    /* 右上角叉叉：关掉面板 */
@@ -1719,6 +1990,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
     }
 
     RefreshSubject();          /* 先按本机时间定一次当前科目 */
+    RefreshCollapse();         /* V3.1.0：启动时按偏好判定收起/展开 */
     g_lastFrame = GetTickCount();
     ShowWindow(g_hwnd, SW_SHOWNA);
     Render();

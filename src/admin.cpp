@@ -28,7 +28,7 @@
 enum {
     IDC_USER = 1001, IDC_PASS, IDC_LOGIN, IDC_CANCEL, IDC_LOGINMSG,
     IDC_WHO, IDC_SUBJECT, IDC_SAVEBTN, IDC_STATUS,
-    IDC_TAB0 = 1020, IDC_TAB1, IDC_TAB2, IDC_TAB3, IDC_TAB4,
+    IDC_TAB0 = 1020, IDC_TAB1, IDC_TAB2, IDC_TAB3, IDC_TAB4, IDC_TAB5,
     IDC_LV = 1040, IDC_WEDIT, IDC_WAPPLY, IDC_WRESET, IDC_WZERO, IDC_TIP0,
     IDC_SLOTS = 1050, IDC_TT, IDC_TTAPPLY, IDC_TIP1,
     IDC_SU = 1055, IDC_SP, IDC_TEACH, IDC_TAPPLY, IDC_TIP2,
@@ -36,8 +36,11 @@ enum {
     IDC_INFO = 1070, IDC_SAVENOW, IDC_RELOAD, IDC_EXPORT, IDC_OPENDIR, IDC_TIP4,
     IDC_TTGRID = 1080, IDC_TTERASE, IDC_TTSEL, IDC_AUTORUN,
     IDC_SUBJ = 1090, IDC_SUBJAPPLY,
+    IDC_PREFLV = 1100, IDC_PREFAPPLY, IDC_PREFTIP,
     IDC_PALETTE0 = 1200
 };
+
+#define PAGE_COUNT 6
 
 /* ---------------- 状态 ---------------- */
 static HWND   g_admin = NULL;
@@ -61,7 +64,7 @@ static std::wstring g_editSubject;
 
 static HWND hUser, hPass, hLoginBtn, hLoginMsg;
 static HWND hWho, hSubject, hSaveBtn, hStatus;
-static HWND hTab[5];
+static HWND hTab[PAGE_COUNT];
 static HWND hLv, hWEdit, hWApply, hWReset, hWZero, hTip0;
 static HWND hSlots, hTtApply, hTip1;
 static HWND hSu, hSp, hTeach, hTApply, hTip2;
@@ -90,7 +93,10 @@ struct CtlSet {
     void add(HWND w) { if (w && n < 64) h[n++] = w; }
     void show(bool s) { for (int i = 0; i < n; ++i) ShowWindow(h[i], s ? SW_SHOW : SW_HIDE); }
 };
-static CtlSet cLogin, cTop, cPage[5];
+static CtlSet cLogin, cTop, cPage[PAGE_COUNT];
+
+/* 偏好页：科目勾选 ListView（勾选=该科目自动收起为边缘把手） */
+static HWND hPrefLv = NULL, hPrefApply = NULL, hPrefTip = NULL;
 
 static inline int S(int v) { return (int)(v * g_sc + 0.5f); }
 
@@ -148,7 +154,7 @@ static void BuildUI(HWND w)
        变成叠在其它页上的真控件“残影”。 */
     cLogin.n = 0;
     cTop.n   = 0;
-    for (int i = 0; i < 5; ++i) cPage[i].n = 0;
+    for (int i = 0; i < PAGE_COUNT; ++i) cPage[i].n = 0;
     g_palette.clear();
 
     /* ============ 登录视图 ============ */
@@ -195,10 +201,11 @@ static void BuildUI(HWND w)
         hStatus = Mk(w, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 16, 44, 868, 22, IDC_STATUS, g_font);
         cTop.add(hStatus);
 
-        static const wchar_t *kTabName[5] = { L"加权", L"课表", L"老师账号", L"花名册", L"数据" };
-        for (int i = 0; i < 5; ++i) {
+        static const wchar_t *kTabName[PAGE_COUNT] =
+            { L"加权", L"课表", L"老师账号", L"花名册", L"数据", L"偏好" };
+        for (int i = 0; i < PAGE_COUNT; ++i) {
             hTab[i] = Mk(w, L"BUTTON", kTabName[i], BS_PUSHBUTTON | WS_TABSTOP,
-                         16 + i * 126, 74, 120, 32, IDC_TAB0 + i, g_font);
+                         16 + i * 140, 74, 132, 32, IDC_TAB0 + i, g_font);
             cTop.add(hTab[i]);
         }
     }
@@ -397,6 +404,43 @@ static void BuildUI(HWND w)
                    SS_LEFT, 16, 344, 868, 170, IDC_TIP4, g_font);
         cPage[4].add(hTip4);
     }
+
+    /* ============ 页 5：使用偏好（按科目收起浮窗） ============ */
+    {
+        hPrefLv = Mk(w, L"SysListView32", L"",
+                     LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP,
+                     16, 126, 560, 420, IDC_PREFLV, g_font);
+        cPage[5].add(hPrefLv);
+        (void)ListView_SetExtendedListViewStyle(
+            hPrefLv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER |
+                     LVS_EX_CHECKBOXES);   /* 勾选 = 该科目自动收起 */
+        /* 列在建控件时插一次即可：RebuildUI 会连控件一起销毁重建，
+           新 hPrefLv 自然是空列；ShowPage 只负责删行、填行。
+           （老版 MinGW 头文件没有 ListView_GetColumnCount，绕开它。） */
+        {
+            LVCOLUMNW col;
+            ZeroMemory(&col, sizeof(col));
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.pszText = (LPWSTR)L"科目";
+            col.cx = S(520);
+            ListView_InsertColumn(hPrefLv, 0, &col);
+        }
+
+        hPrefApply = Mk(w, L"BUTTON", L"应用偏好", BS_PUSHBUTTON | WS_TABSTOP,
+                        592, 126, 160, 36, IDC_PREFAPPLY, g_font);
+        cPage[5].add(hPrefApply);
+
+        hPrefTip = Mk(w, L"STATIC",
+                      L"使用偏好设置\r\n"
+                      L"\r\n"
+                      L"勾选某个科目 = 上这门课时浮窗自动收起为屏幕边缘的「>」小把手，\r\n"
+                      L"不打扰课堂；点击「>」才展开完整悬浮球，进入下一节自动按此表重判。\r\n"
+                      L"\r\n"
+                      L"不勾选的科目正常显示完整浮窗。\r\n"
+                      L"只有超级管理员能改；改完点「应用偏好」立即生效。",
+                      SS_LEFT, 592, 176, 292, 300, IDC_PREFTIP, g_font);
+        cPage[5].add(hPrefTip);
+    }
 }
 
 /* ---------------- 视图切换 ---------------- */
@@ -415,14 +459,15 @@ static void ShowPage(int p)
        落在父窗口里会被“裁掉子窗口”跳过，而被盖住的兄弟控件（列表等）
        又不会被自动通知重画 —— 旧页的「用法」框/按钮就留在屏幕上，
        要点到列表某一行那块才恢复。 */
-    for (int i = 0; i < 5; ++i) if (i != p) cPage[i].show(false);
+    for (int i = 0; i < PAGE_COUNT; ++i) if (i != p) cPage[i].show(false);
     cPage[p].show(true);
     if (g_admin)
         RedrawWindow(g_admin, NULL, NULL,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 
-    static const wchar_t *kTabName[5] = { L"加权", L"课表", L"老师账号", L"花名册", L"数据" };
-    for (int i = 0; i < 5; ++i) {
+    static const wchar_t *kTabName[PAGE_COUNT] =
+        { L"加权", L"课表", L"老师账号", L"花名册", L"数据", L"偏好" };
+    for (int i = 0; i < PAGE_COUNT; ++i) {
         std::wstring t = (i == p) ? (std::wstring(L"● ") + kTabName[i])
                                   : (std::wstring(L"○ ") + kTabName[i]);
         SetText(hTab[i], t);
@@ -462,6 +507,21 @@ static void ShowPage(int p)
         SendMessageW(hAutoRun, BM_SETCHECK,
                      Data_AutoStartIsOn() ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    if (p == 5) {
+        /* 偏好页：科目列表 + 勾选状态（勾选=该科目收起为边缘把手） */
+        ListView_DeleteAllItems(hPrefLv);
+        for (size_t i = 0; i < g_data.subjects.size(); ++i) {
+            LVITEMW it;
+            ZeroMemory(&it, sizeof(it));
+            it.mask = LVIF_TEXT;
+            it.iItem = (int)i;
+            it.iSubItem = 0;
+            it.pszText = (LPWSTR)g_data.subjects[i].c_str();
+            int pos = ListView_InsertItem(hPrefLv, &it);
+            if (pos >= 0)
+                ListView_SetCheckState(hPrefLv, pos, SubjectIsHidden(g_data.subjects[i]) ? TRUE : FALSE);
+        }
+    }
 }
 
 static void EnterLoginView()
@@ -471,7 +531,7 @@ static void EnterLoginView()
     SetText(hPass, L"");
     cLogin.show(true);
     cTop.show(false);
-    for (int i = 0; i < 5; ++i) cPage[i].show(false);
+    for (int i = 0; i < PAGE_COUNT; ++i) cPage[i].show(false);
     /* 回到登录视图时也整窗重画一次，避免上一页控件（或登录前的内容）留下残影 */
     if (g_admin)
         RedrawWindow(g_admin, NULL, NULL,
@@ -515,7 +575,7 @@ static void EnterAdminView()
     RefreshSubjectCombo();
 
     /* 老师只给「加权」页 */
-    for (int i = 1; i < 5; ++i) ShowWindow(hTab[i], g_super ? SW_SHOW : SW_HIDE);
+    for (int i = 1; i < PAGE_COUNT; ++i) ShowWindow(hTab[i], g_super ? SW_SHOW : SW_HIDE);
 
     g_editSubject.clear();
     ShowPage(0);
@@ -917,7 +977,29 @@ static void OnCommand(HWND w, int id, int code)
         if (code == BN_CLICKED) DestroyWindow(w);
         break;
     case IDC_TAB0: case IDC_TAB1: case IDC_TAB2: case IDC_TAB3: case IDC_TAB4:
+    case IDC_TAB5:
         if (code == BN_CLICKED) ShowPage(id - IDC_TAB0);
+        break;
+    case IDC_PREFAPPLY:
+        if (code == BN_CLICKED) {
+            /* 读回每个科目的勾选状态，写入 [prefs] 段并落盘 */
+            std::wstring body;
+            for (size_t i = 0; i < g_data.subjects.size(); ++i) {
+                LVITEMW it;
+                ZeroMemory(&it, sizeof(it));
+                it.mask = LVIF_TEXT;
+                it.iItem = (int)i;
+                it.iSubItem = 0;
+                wchar_t buf[128];
+                buf[0] = 0;
+                it.pszText = buf;
+                it.cchTextMax = 128;
+                if (ListView_GetItem(hPrefLv, &it) && ListView_GetCheckState(hPrefLv, (int)i))
+                    body += std::wstring(buf) + L"\n";
+            }
+            HiddenSubjectsApply(body);
+            Status(L"使用偏好已保存 · " + NowText());
+        }
         break;
     case IDC_SUBJECT:
         if (code == CBN_SELCHANGE) {
@@ -1246,12 +1328,20 @@ void Admin_Tick()
     ApplyZoomNow(g_admin);
 }
 
-/* 由主循环帧回调触发：真正应用缩放 */
+/* 由主循环帧回调触发：真正应用缩放。
+   V3.1.0 优化：重建 70+ 控件时若每建一个就绘制一次，会出现登录标题被放大、
+   顶部残留「编辑科目」下拉框的中间态（录屏里缩放过程能看到）。
+   做法：整段重建期间用 WM_SETREDRAW 冻结父窗口绘制，全部建好、显隐设好、
+   外框尺寸调好后再一次性放开并整窗重画 —— 用户只会看到缩放前/缩放后两帧。 */
 static void ApplyZoomNow(HWND w)
 {
     g_sc = g_dpi * g_zoom;
+    SendMessageW(w, WM_SETREDRAW, FALSE, 0);
     RebuildUI(w);
     ResizeAdminWindow(w);
+    SendMessageW(w, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(w, NULL, NULL,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
 }
 
 /* ---------------- 对外接口 ---------------- */

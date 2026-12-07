@@ -608,6 +608,15 @@ static std::wstring SerializeText()
     out += L"special " + IntToW(g_data.specialDay) + L"\n";
     out += L"hide_ms " + IntToW(g_data.hideMs) + L"\n";      /* -1 = 未设置 */
     out += L"admin_zoom " + IntToW(g_data.adminZoom) + L"\n";/* 0 = 未设置 */
+    out += L"\n";
+
+    out += L"[prefs]\n";
+    out += L"# 使用偏好：列出需要自动收起为边缘 > 把手的科目（每行一个）；\n";
+    out += L"# 不在此列的科目正常显示完整浮窗。空段 = 全部科目都显示。\n";
+    for (std::set<std::wstring>::iterator it = g_data.hiddenSubjects.begin();
+         it != g_data.hiddenSubjects.end(); ++it) {
+        out += *it + L"\n";
+    }
 
     return out;
 }
@@ -774,6 +783,12 @@ static bool ParseUtf8(const std::string &body)
             if (tok[0] == L"admin_zoom" && tok.size() >= 2) {
                 int v = _wtoi(tok[1].c_str());
                 d.adminZoom = (v >= 70 && v <= 200) ? v : 0;
+            }
+        } else if (section == L"prefs") {
+            /* 每行一个科目名：该科目自动收起为边缘把手 */
+            if (!tok[0].empty() && tok[0][0] != L'#') {
+                std::wstring subj = tok[0];
+                if (!subj.empty()) d.hiddenSubjects.insert(subj);
             }
         }
     }
@@ -964,6 +979,53 @@ bool Data_AutoStartIsOn()
     r = RegQueryValueExW(hk, kAutoRunVal, 0, NULL, (BYTE*)buf, &sz);
     RegCloseKey(hk);
     return (r == ERROR_SUCCESS);
+}
+
+/* ---------------- 使用偏好：按科目收起 ---------------- */
+bool SubjectIsHidden(const std::wstring &s)
+{
+    return g_data.hiddenSubjects.find(s) != g_data.hiddenSubjects.end();
+}
+
+void SubjectSetHidden(const std::wstring &s, bool hidden, bool save)
+{
+    if (s.empty()) return;
+    if (hidden) g_data.hiddenSubjects.insert(s);
+    else        g_data.hiddenSubjects.erase(s);
+    if (save) Data_Save();
+}
+
+std::wstring HiddenSubjectsBody()
+{
+    std::wstring out;
+    for (std::set<std::wstring>::iterator it = g_data.hiddenSubjects.begin();
+         it != g_data.hiddenSubjects.end(); ++it) {
+        out += *it + L"\n";
+    }
+    return out;
+}
+
+bool HiddenSubjectsApply(const std::wstring &body)
+{
+    std::set<std::wstring> parsed;
+    std::wstring cur;
+    for (size_t i = 0; i <= body.size(); ++i) {
+        if (i == body.size() || body[i] == L'\n' || body[i] == L'\r') {
+            std::wstring line = TrimW(cur);
+            cur.clear();
+            if (line.empty() || line[0] == L'#') continue;
+            /* 科目名不合法（带分隔符/方括号）就跳过，防止注入别的段 */
+            if (line.find(L'[') != std::wstring::npos ||
+                line.find(L']') != std::wstring::npos ||
+                line.find(L' ') != std::wstring::npos ||
+                line.find(L'\t') != std::wstring::npos) continue;
+            parsed.insert(line);
+        } else {
+            cur += body[i];
+        }
+    }
+    g_data.hiddenSubjects = parsed;
+    return Data_Save();
 }
 
 static bool DirWritable(const std::wstring &dir)

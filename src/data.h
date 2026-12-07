@@ -55,6 +55,10 @@ struct AppData {
        重启后注册表被打回原形，数据文件跟着 U 盘就不会丢 */
     int  hideMs     = -1;           /* 面板停留毫秒；-1 = 数据文件里还没写过（用注册表/默认） */
     int  adminZoom  = 0;            /* 管理界面缩放百分比（70~200）；0 = 还没写过 */
+
+    /* 使用偏好：这些科目上课时浮窗自动收起为边缘 ">" 把手，点击才展开；
+       不在集合里的科目正常显示完整浮窗。存进 [prefs] 段。 */
+    std::set<std::wstring> hiddenSubjects;
 };
 
 /* ---------------- 运行时全局 ---------------- */
@@ -118,5 +122,11 @@ std::wstring JoinPath(const std::wstring &dir, const std::wstring &name);
 bool         FileExists(const std::wstring &p);
 bool         Data_ReadTextFile(const std::wstring &path, std::wstring &out);  /* 自动识别 UTF-8 / GBK */
 bool         IsSubjectKnown(const std::wstring &s);
+
+/* ---------------- 使用偏好：按科目收起 ---------------- */
+bool         SubjectIsHidden(const std::wstring &s);   /* 该科目是否设为自动收起 */
+void         SubjectSetHidden(const std::wstring &s, bool hidden, bool save = true);
+std::wstring HiddenSubjectsBody();                     /* [prefs] 段正文（管理界面用） */
+bool         HiddenSubjectsApply(const std::wstring &body); /* 应用 [prefs] 段正文 */
 
 #endif /* CHOUXUEHAO_DATA_H */
