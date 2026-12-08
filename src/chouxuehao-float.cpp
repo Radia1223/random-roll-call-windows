@@ -123,11 +123,6 @@ static int         g_collapsePeriod  = -1;
 /* 用户在右键菜单里手动点了「收起浮窗」：跨节保持收起，直到手动展开或重启。
    优先级高于按科目的自动判定（自动判定见 RefreshCollapse）。 */
 static bool        g_manualCollapsed = false;
-/* 收起前的球位置（球心屏幕坐标 + 窗口 Y），展开时回到这里。
-   收起时窗口会被平移到屏幕边缘，g_winX 是"边缘态"，所以必须另存原位。 */
-static int         g_ballScreenX = 0;   /* 收起前球心屏幕 X */
-static int         g_expandWinY  = 0;   /* 收起前窗口 Y */
-
 /* 抽奖粒子 */
 struct Confetti { float x, y, vx, vy, rot, vr, s; BYTE r, g, b; };
 struct Burst   { float x, y, t0; BYTE r, g, b; };
@@ -283,15 +278,13 @@ static bool HitHandle(int x, int y)
            y >= hy - S(2) && y <= hy + hh + S(2);
 }
 
-/* 进入收起态：记下球此刻的屏幕位置，再把把手平移、吸附到就近的屏幕左右边缘。
+/* 进入收起态：把把手平移、吸附到就近的屏幕左右边缘。
    窗口本体是 layered 透明的，收起时大部分可以伸出屏外，只要把手中心贴边即可。 */
 static void SnapHandleToEdge()
 {
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int cx = g_winX + S(BallCX());        /* 球心当前屏幕 X（改 flip 前取值） */
-    g_ballScreenX = cx;                   /* 记住原位，展开时回来 */
-    g_expandWinY  = g_winY;
 
     bool toRight = (cx > vx + vw / 2);    /* 就近贴边：过中线贴右，否则贴左 */
     g_flip = toRight;                     /* 贴右->球在窗口右侧->箭头朝左指屏内 */
@@ -301,11 +294,22 @@ static void SnapHandleToEdge()
     g_winX = edge - S(BallCX());          /* 平移窗口使把手中心正好落在边缘 */
 }
 
-/* 退出收起态：球回到收起前的屏幕位置（flip 已在拖动中可能变化，用球心屏幕 X 还原） */
+/* 退出收起态：就近展开——球从把手当前贴的那一侧就地弹出，不再回到收起前的坐标。
+   窗口整体贴回该侧边缘：贴右时球在窗口右缘、面板朝左（屏内），贴左反之。
+   竖直方向保持把手当前高度（Y 不动），由 ClampPos 夹取到屏内。
+   注意：调用方（RefreshCollapse / OpenCollapsedForThisPeriod）调用时 g_collapsed
+   仍为 true，必须先置 false，否则 ClampPos 会走"把手贴边"分支把位置改回去。 */
 static void RestoreBallFromEdge()
 {
-    g_winX = g_ballScreenX - S(BallCX());
-    g_winY = g_expandWinY;
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int handleX = g_winX + S(BallCX());   /* 把手中心当前屏幕 X */
+    bool toRight = (handleX > vx + vw / 2);
+
+    g_collapsed = false;                  /* 让 ClampPos 按展开态夹取 */
+    g_flip = toRight;                     /* 面板朝屏幕内侧 */
+    g_winX = toRight ? (vx + vw - g_W) : vx;   /* 窗口整体贴回该侧边缘 */
+    /* g_winY 不动：就地展开，保持把手的竖直位置 */
     ClampPos();
 }
 
@@ -1278,7 +1282,7 @@ static bool RefreshCollapse()
     if (want == g_collapsed) return false;
 
     if (want) {
-        /* 收起：记住球原位，把手吸附到就近屏幕边缘；结果面板一并撤掉 */
+        /* 收起：把手吸附到就近屏幕边缘；结果面板一并撤掉 */
         SnapHandleToEdge();
         g_drawing  = false;
         g_result   = -1;
@@ -1286,7 +1290,7 @@ static bool RefreshCollapse()
         g_progress = 0.0;
         g_animDur  = 0;
     } else {
-        /* 展开：球回到收起前的屏幕位置 */
+        /* 展开：从把手当前所在的屏幕侧就近展开 */
         RestoreBallFromEdge();
     }
     g_collapsed = want;
@@ -1296,7 +1300,7 @@ static bool RefreshCollapse()
 /* 点把手 / 右键菜单抽签：本节强制把整颗球放出来 */
 static void OpenCollapsedForThisPeriod()
 {
-    if (g_collapsed) RestoreBallFromEdge();   /* 球从边缘回到收起前的位置 */
+    if (g_collapsed) RestoreBallFromEdge();   /* 从边缘就近展开整颗球 */
     g_collapsed       = false;
     g_collapseForced  = true;      /* 本节内不再被按科目的自动判定收起 */
     g_collapsePeriod  = g_curPeriod;
