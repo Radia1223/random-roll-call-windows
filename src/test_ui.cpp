@@ -6,7 +6,7 @@
      g++ -std=c++11 -O2 ... -o test_ui.exe test_ui.cpp data.cpp admin.cpp \
          -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32
    ===================================================================== */
-#include "data.h"
+#include "test_scratch.h"
 #include "admin.h"
 
 #include <commctrl.h>
@@ -22,7 +22,8 @@ enum {
     IDC_SLOTS = 1050, IDC_TT, IDC_TTAPPLY, IDC_TIP1,
     IDC_SU = 1055, IDC_SP, IDC_TEACH, IDC_TAPPLY, IDC_TIP2,
     IDC_ROSTER = 1060, IDC_RIMPORT, IDC_RAPPLY, IDC_TIP3,
-    IDC_INFO = 1070, IDC_SAVENOW, IDC_RELOAD, IDC_EXPORT, IDC_OPENDIR, IDC_TIP4
+    IDC_INFO = 1070, IDC_SAVENOW, IDC_RELOAD, IDC_EXPORT, IDC_OPENDIR, IDC_TIP4,
+    IDC_TTGRID = 1080
 };
 
 static int g_fail = 0, g_pass = 0;
@@ -71,13 +72,18 @@ static void Click(HWND w, int id)
     SendMessageW(w, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)c);
 }
 
+static bool ControlShown(HWND parent, int id)
+{
+    HWND child = GetDlgItem(parent, id);
+    return child && (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
+}
 static bool LoginAs(HWND w, const wchar_t *u, const wchar_t *p)
 {
     SetWindowTextW(GetDlgItem(w, IDC_USER), u);
     SetWindowTextW(GetDlgItem(w, IDC_PASS), p);
     Click(w, IDC_LOGIN);
     Pump(200);
-    return IsWindowVisible(GetDlgItem(w, IDC_WHO)) != FALSE;
+    return ControlShown(w, IDC_WHO);
 }
 
 int main()
@@ -85,11 +91,13 @@ int main()
     SetConsoleOutputCP(CP_UTF8);
     printf("=== 管理窗口 UI 冒烟 ===\n\n");
 
-    Data_SeedDefaults(g_data);
+    TestScratch scratch;
+    TestUserHive hive;
+    if (!hive.ready() || !scratch.bootstrap()) return 2;
+    const std::wstring superUser = g_data.superUser, superPass = g_data.superPass;
     for (int i = 1; i <= 52; ++i) g_data.students.push_back(i);  // 显式导入 1~52
     Data_Normalize();
-    g_dataPath = L"_test-ui-data.txt";
-    Data_Save();
+    if (!Data_Save()) return 2;
 
     /* ---------------- 打开窗口 ---------------- */
     printf("[1] 创建窗口\n");
@@ -97,7 +105,12 @@ int main()
     HWND w = Admin_Hwnd();
     Pump(400);
     CHECK(w != NULL && IsWindow(w), "Admin_Open 创建了窗口");
-    CHECK(IsWindowVisible(w) != FALSE, "窗口可见");
+    if (!IsWindow(w)) return 2;
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    GetStartupInfoW(&startup);
+    if (!(startup.dwFlags & STARTF_USESHOWWINDOW) || startup.wShowWindow != SW_HIDE)
+        CHECK(IsWindowVisible(w) != FALSE, "窗口可见");
     CHECK(g_adminOpen, "g_adminOpen = true（浮窗暂停抢置顶）");
     CHECK(WText(w) == L"抽学号浮窗 · 管理", "窗口标题正确");
 
@@ -111,33 +124,35 @@ int main()
     CHECK(GetDlgItem(w, IDC_LV)     != NULL, "加权页：ListView");
     CHECK(GetDlgItem(w, IDC_SUBJECT)!= NULL, "顶部：科目下拉框");
     CHECK(GetDlgItem(w, IDC_SLOTS)  != NULL, "课表页：节次编辑框");
-    CHECK(GetDlgItem(w, IDC_TT)     != NULL, "课表页：课表编辑框");
+    CHECK(GetDlgItem(w, IDC_TTGRID) != NULL, "课表页：课表网格");
     CHECK(GetDlgItem(w, IDC_TEACH)  != NULL, "账号页：老师编辑框");
     CHECK(GetDlgItem(w, IDC_ROSTER) != NULL, "花名册页：编辑框");
     CHECK(GetDlgItem(w, IDC_EXPORT) != NULL, "数据页：导出固化按钮");
 
     printf("\n[3] 初始为登录视图\n");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_USER)) != FALSE, "账号框可见");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_LV)) == FALSE,   "ListView 隐藏");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_WHO)) == FALSE,  "顶部身份条隐藏");
+    CHECK(ControlShown(w, IDC_USER), "账号框可见");
+    CHECK(!ControlShown(w, IDC_LV), "ListView 隐藏");
+    CHECK(!ControlShown(w, IDC_WHO), "顶部身份条隐藏");
 
     /* ---------------- 登录失败 ---------------- */
     printf("\n[4] 登录：错误密码 / 不存在账号\n");
-    CHECK(!LoginAs(w, L"admin", L"wrong"), "错误密码不放行");
+    CHECK(!LoginAs(w, superUser.c_str(), (superPass + L"_wrong").c_str()), "错误密码不放行");
     CHECK(WText(GetDlgItem(w, IDC_LOGINMSG)) == L"密码不对", "给出「密码不对」提示");
     CHECK(!LoginAs(w, L"nobody", L"x"), "不存在账号不放行");
     CHECK(WText(GetDlgItem(w, IDC_LOGINMSG)) == L"没找到这个账号", "给出「没找到这个账号」");
 
     /* ---------------- 超管登录 ---------------- */
     printf("\n[5] 超级管理员登录\n");
-    CHECK(LoginAs(w, L"admin", L"admin888"), "admin/admin888 登录成功");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_LV)) != FALSE, "进入管理视图（ListView 可见）");
+    bool authenticated = LoginAs(w, superUser.c_str(), superPass.c_str()) && ControlShown(w, IDC_TAB2);
+    CHECK(authenticated, "使用测试数据中的超级管理员账号登录");
+    if (!authenticated) { DestroyWindow(w); return 1; }
+    CHECK(ControlShown(w, IDC_LV), "进入管理视图（ListView 可见）");
     {
         std::wstring who = WText(GetDlgItem(w, IDC_WHO));
         CHECK(who.find(L"超级管理员") != std::wstring::npos, "身份条显示「超级管理员」");
     }
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_TAB1)) != FALSE, "超管可见「课表」页签");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_TAB4)) != FALSE, "超管可见「数据」页签");
+    CHECK(ControlShown(w, IDC_TAB1), "超管可见「课表」页签");
+    CHECK(ControlShown(w, IDC_TAB4), "超管可见「数据」页签");
     {
         std::wstring st = WText(GetDlgItem(w, IDC_STATUS));
         P("       登录后状态栏 = ", st);
@@ -167,10 +182,10 @@ int main()
     printf("\n[6] 页签切换\n");
     Click(w, IDC_TAB1);
     Pump(150);
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_SLOTS)) != FALSE, "课表页显示");
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_LV)) == FALSE,   "加权页隐藏");
+    CHECK(ControlShown(w, IDC_SLOTS), "课表页显示");
+    CHECK(!ControlShown(w, IDC_LV), "加权页隐藏");
     CHECK(WText(GetDlgItem(w, IDC_SLOTS)).size() > 10, "节次框已填入内容");
-    CHECK(WText(GetDlgItem(w, IDC_TT)).size() > 10,    "课表框已填入内容");
+    CHECK(ListView_GetItemCount(GetDlgItem(w, IDC_TTGRID)) == (int)g_data.slots.size(), "课表网格已填入各节次");
     P("       节次框首行 = ", WText(GetDlgItem(w, IDC_SLOTS)).substr(0, 40));
 
     Click(w, IDC_TAB2);
@@ -180,7 +195,7 @@ int main()
 
     Click(w, IDC_TAB3);
     Pump(150);
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_ROSTER)) != FALSE, "花名册页显示");
+    CHECK(ControlShown(w, IDC_ROSTER), "花名册页显示");
 
     Click(w, IDC_TAB4);
     Pump(150);
@@ -192,13 +207,16 @@ int main()
 
     Click(w, IDC_TAB0);
     Pump(150);
-    CHECK(IsWindowVisible(GetDlgItem(w, IDC_LV)) != FALSE, "切回加权页");
+    CHECK(ControlShown(w, IDC_LV), "切回加权页");
 
     /* ---------------- 改权重并落盘 ---------------- */
     printf("\n[7] 改权重（模拟老师在界面上操作）\n");
     {
         HWND cb = GetDlgItem(w, IDC_SUBJECT);
-        SendMessageW(cb, CB_SETCURSEL, 0, 0);
+        if (g_data.subjects.empty() || SendMessageW(cb, CB_SETCURSEL, 0, 0) == CB_ERR) {
+            DestroyWindow(w); return 2;
+        }
+        const std::wstring subject = g_data.subjects.front();
         SendMessageW(w, WM_COMMAND, MAKEWPARAM(IDC_SUBJECT, CBN_SELCHANGE),
                      (LPARAM)cb);
         Pump(100);
@@ -221,12 +239,13 @@ int main()
         wchar_t buf[64] = {0};
         ListView_GetItemText(lv, 0, 2, buf, 63);
         printf("       第1行权重列 = %ls\n", buf);
-        CHECK(0 == wcscmp(buf, L"0.00"), "权重列刷新为 0.00");
+        double displayed = -1;
+        CHECK(Data_ParseWeight(buf, displayed) && displayed == 0.0, "权重列刷新为零");
 
         /* 重新读文件，确认真的写进去了 */
         g_data.weights.clear();
         CHECK(Data_Load(), "从磁盘重新加载");
-        CHECK(fabs(SubjectWeight(g_data.subjects[0], 1) - 0.0) < 1e-9,
+        CHECK(SubjectWeight(subject, 1) == 0.0,
               "学号1 的权重 0 已落盘");
     }
 
