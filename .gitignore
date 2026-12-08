@@ -1,0 +1,18 @@
+# Local classroom configuration (roster and account fields); track only the named example.
+chouxuehao-data*.txt
+!chouxuehao-data.example.txt
+*.bak
+*.tmp
+*.log
+
+# Compiler outputs and local test runs
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+_test-*.txt
+_embedtest/
+/build/
+/out/
+__pycache__/

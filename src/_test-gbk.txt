@@ -1,7 +1,0 @@
-[super]
-admin admin888
-
-[subjects]
-物理
-化学
-通用
