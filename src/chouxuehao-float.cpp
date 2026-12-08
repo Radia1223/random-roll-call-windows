@@ -26,11 +26,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-/* 下面三个显式包含，不依赖 data.h/admin.h 的间接引入：
-   头文件一调整这里就会整体编译失败，算是一种脆弱的耦合 */
+#include <limits.h>
 #include <string>
-#include <map>
-#include <set>
 #include <vector>
 
 #include "data.h"
@@ -89,6 +86,8 @@ static double      g_progress = 0.0;      /* 0=收起 1=展开 */
 static int         g_target   = 0;
 static bool        g_drawing  = false;
 static int         g_result   = -1;
+static std::wstring g_resultSubject, g_resultCaption;
+static int          g_resultDate = 0;
 static float       g_spin      = 0.0f;
 static DWORD       g_drawStart = 0;   /* 本次抽取开始时刻 */
 static DWORD       g_resultTime= 0;   /* 结果显示时刻，用于自动收起 */
@@ -97,6 +96,7 @@ static DWORD       g_lastTop   = 0;   /* 上次重申置顶的时刻 */
 /* 当前科目（每秒按本机时间重算一次） */
 static std::wstring g_curSubject = L"通用";
 static int          g_curPeriod  = 0;
+static int          g_curDate = 0;
 static DWORD        g_lastClock  = 0;
 static std::wstring g_stripKey;       /* 状态条缓存的内容，变了才重绘 */
 
@@ -105,11 +105,13 @@ static bool        g_specialActive = false;   /* 特殊模式是否激活（手�
 /* 「当堂科目」临时覆盖：只作用于当前这一节，进入下一节自动失效、恢复课表。
    纯内存，不写数据文件，重启即无。 */
 static std::wstring g_tempSubject;
-static int          g_tempPeriod   = -1;      /* 覆盖所绑定的节次 */
+struct LessonBinding {
+    int date, period, startMin, endMin, validFromMin;
+};
+static LessonBinding g_tempSlot = {};
 static bool        g_lotteryMode   = false;   /* 抽奖模式开关 */
 static int         g_lotteryAnim   = 0;       /* 0=关 1=进行中 */
 static DWORD       g_lotteryStart  = 0;
-static std::map<std::wstring, std::set<int> > g_drawnBySubject;  /* 各科目当天已抽学号集合（按科目去重） */
 static DWORD       g_lastFrame     = 0;       /* 粒子动画 dt 用 */
 static bool        g_big           = false;   /* 是否处于抽奖大窗 */
 
@@ -120,13 +122,12 @@ static bool        g_big           = false;   /* 是否处于抽奖大窗 */
 static bool        g_collapsed       = false;
 static bool        g_collapseForced  = false;
 static int         g_collapsePeriod  = -1;
+static int         g_collapseDate    = 0;
 /* 用户在右键菜单里手动点了「收起浮窗」：跨节保持收起，直到手动展开或重启。
    优先级高于按科目的自动判定（自动判定见 RefreshCollapse）。 */
 static bool        g_manualCollapsed = false;
-/* 收起前的球位置（球心屏幕坐标 + 窗口 Y），展开时回到这里。
-   收起时窗口会被平移到屏幕边缘，g_winX 是"边缘态"，所以必须另存原位。 */
-static int         g_ballScreenX = 0;   /* 收起前球心屏幕 X */
-static int         g_expandWinY  = 0;   /* 收起前窗口 Y */
+struct BallPosition { int x, y; bool flip; };
+static BallPosition g_expandedPos = {};
 
 /* 抽奖粒子 */
 struct Confetti { float x, y, vx, vy, rot, vr, s; BYTE r, g, b; };
@@ -146,7 +147,7 @@ static int         g_winXSave = 0, g_winYSave = 0;   /* 抽奖大窗前的浮窗
 static bool        g_mouseDown = false, g_dragging = false, g_downBall = false, g_downPanel = false;
 static bool        g_pressWrong = false, g_pressClose = false;   /* 按下态（点击感） */
 static POINT       g_ptDown = {0,0};
-static int         g_winStartX = 0, g_winStartY = 0;
+static POINT       g_dragBallStart = {0,0};
 
 static Font       *g_fontBig = NULL;
 static Font       *g_fontSmall = NULL;
@@ -237,8 +238,7 @@ static inline float BallCY() { return (float)L_TOP_H - (float)L_BALL / 2.0f - 10
      false = 面板在球右侧（球贴窗口左缘）—— 球在屏幕左半边时用
      true  = 面板在球左侧（球贴窗口右缘）—— 球在屏幕右半边时用
    换向时把窗口平移 (L_PANEL_W + L_GAP)，球在屏幕上原地不动。
-   判定时机：点「抽」时 + 拖动过程中跨越屏幕中线时（拖动只吸收换向位移）。
-   配合「窗口整体始终在屏内」的夹取，球在左右两侧都能贴到屏幕边缘。
+   点「抽」或拖动时，按球心所在显示器的工作区决定方向；透明余量允许越界。
    --------------------------------------------------------------------- */
 static bool g_flip = false;
 
@@ -248,17 +248,50 @@ static inline float BallCX()
                   : (float)(L_BALL_PAD + L_BALL / 2);
 }
 
-static void ClampPos();                     /* 定义在后面（位置记忆一节） */
+static void ClampPos();
+
+static POINT BallScreenPoint()
+{
+    const int originX = g_big ? g_winXSave : g_winX;
+    const int originY = g_big ? g_winYSave : g_winY;
+    const int offsetX = S(BallCX()), offsetY = S(BallCY());
+    POINT point = { originX > LONG_MAX - offsetX ? LONG_MAX : originX + offsetX,
+                    originY > LONG_MAX - offsetY ? LONG_MAX : originY + offsetY };
+    return point;
+}
+
+static RECT WorkAreaAt(POINT point)
+{
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &info))
+        return IsRectEmpty(&info.rcWork) ? info.rcMonitor : info.rcWork;
+    RECT primary;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &primary, 0)) return primary;
+    RECT screen = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    return screen;
+}
+
+static bool OnRightHalf(int centerX, const RECT &work)
+{
+    return centerX > work.left + (work.right - work.left) / 2;
+}
+
+static int FitCenter(int center, int low, int high, int before, int after)
+{
+    if (high - low < before + after) return low + (high - low) / 2;
+    if (center < low + before) return low + before;
+    if (center > high - after) return high - after;
+    return center;
+}
 
 static void UpdateFlip()
 {
-    int ballX = g_winX + S(BallCX());                 /* 球心屏幕 X */
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    bool nf = (ballX > vx + vw / 2);
-    if (nf == g_flip) return;
-    g_flip = nf;
-    g_winX = ballX - S(BallCX());                     /* 平移窗口，球原地不动 */
+    if (!g_collapsed && !g_big) {
+        const POINT ball = BallScreenPoint();
+        g_flip = OnRightHalf(ball.x, WorkAreaAt(ball));
+        g_winX = ball.x - S(BallCX());
+    }
     ClampPos();
 }
 
@@ -287,25 +320,17 @@ static bool HitHandle(int x, int y)
    窗口本体是 layered 透明的，收起时大部分可以伸出屏外，只要把手中心贴边即可。 */
 static void SnapHandleToEdge()
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int cx = g_winX + S(BallCX());        /* 球心当前屏幕 X（改 flip 前取值） */
-    g_ballScreenX = cx;                   /* 记住原位，展开时回来 */
-    g_expandWinY  = g_winY;
-
-    bool toRight = (cx > vx + vw / 2);    /* 就近贴边：过中线贴右，否则贴左 */
-    g_flip = toRight;                     /* 贴右->球在窗口右侧->箭头朝左指屏内 */
-    int halfW = S((float)L_HANDLE_W) / 2;
-    int edge  = toRight ? (vx + vw - halfW - S(2.0f))
-                        : (vx + halfW + S(2.0f));
-    g_winX = edge - S(BallCX());          /* 平移窗口使把手中心正好落在边缘 */
+    g_expandedPos = BallPosition{g_winX, g_winY, g_flip};
+    g_collapsed = true;
+    ClampPos();
 }
 
-/* 退出收起态：球回到收起前的屏幕位置（flip 已在拖动中可能变化，用球心屏幕 X 还原） */
 static void RestoreBallFromEdge()
 {
-    g_winX = g_ballScreenX - S(BallCX());
-    g_winY = g_expandWinY;
+    g_collapsed = false;
+    g_flip = g_expandedPos.flip;
+    g_winX = g_expandedPos.x;
+    g_winY = g_expandedPos.y;
     ClampPos();
 }
 
@@ -331,10 +356,9 @@ static void PanelFullRect(float &x, float &y, float &w, float &h)
 
     /* 球贴近屏幕上缘时窗口可能有一部分在屏幕外：
        面板改为「往下避让」，保证整块面板始终完整可见。 */
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    float topLim = (float)(vy - g_winY) + S(4.0f);
-    float botLim = (float)(vy + vh - g_winY) - S(4.0f) - h;
+    const RECT work = WorkAreaAt(BallScreenPoint());
+    float topLim = (float)(work.top - g_winY) + S(4.0f);
+    float botLim = (float)(work.bottom - g_winY) - S(4.0f) - h;
     if (y < topLim) y = topLim;
     if (botLim > topLim && y > botLim) y = botLim;
 }
@@ -545,25 +569,12 @@ static void DrawPanel(Graphics &g)
         g.DrawString(L"✕", -1, g_fontTiny, ctr, &sf, &cxt);
     }
 
-    /* 顶部一行：抽取中 / 当前科目 · 第几节（+ 特殊模式标记） */
-    std::wstring cap;
-    if (g_drawing) {
-        cap = L"抽取中";
-    } else {
-        cap = g_curSubject;
-        cap += (g_curPeriod >= 0) ? (L" · " + PeriodLabel(g_curPeriod)) : L" · 无课";
-    }
-    if (g_specialActive) {
-        cap += L" · 特殊";
-        if (g_data.specialDay > 0) cap += L"(周" + IntToW(g_data.specialDay) + L")";
-    }
-    if (!g_data.lockedSubject.empty()) cap += L" · 手动";   /* 常驻手动锁定（选择科目） */
-    if (!g_tempSubject.empty()) cap += L" · 本节(" + g_tempSubject + L")";  /* 临时覆盖，仅本节 */
+    const wchar_t *cap = g_drawing ? L"抽取中" : g_resultCaption.c_str();
     RectF capR(ax, y + S(6.0f), rw, S(20.0f));
     SolidBrush capB(Color(215, 168, 205, 255));
-    g.DrawString(cap.c_str(), -1, g_fontSmall, capR, &sf, &capB);
+    g.DrawString(cap, -1, g_fontSmall, capR, &sf, &capB);
 
-    if (g_result >= 0 && !g_drawing) {
+    if (g_result > 0 && !g_drawing) {
         /* 中间大数字：学号（与姓名更均衡） */
         SolidBrush nb(Color(255, 255, 255, 255));
         RectF numR(ax, y + S(26.0f), rw, S(52.0f));
@@ -578,7 +589,7 @@ static void DrawPanel(Graphics &g)
         }
 
         /* 「该生回答错误」加权按钮（仅正常模式显示） */
-        if (!g_lotteryAnim) {
+        if (!g_lotteryAnim && g_resultDate == g_curDate) {
             float wx, wy, ww, wh; WrongBtnRect(wx, wy, ww, wh);
             GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(10.0f));
             SolidBrush wbb(g_pressWrong ? Color(255, 165, 45, 55)
@@ -589,13 +600,16 @@ static void DrawPanel(Graphics &g)
             SolidBrush wbt(Color(255, 225, 205, 255));
             RectF wtr(wx, wy + (g_pressWrong ? S(1.0f) : 0.0f), ww, wh);
             g.DrawString(L"✕ 答错加权", -1, g_fontTiny, wtr, &sf, &wbt);
+        } else if (!g_lotteryAnim) {
+            float wx, wy, ww, wh;
+            WrongBtnRect(wx, wy, ww, wh);
+            SolidBrush note(Color(215, 205, 205, 215));
+            g.DrawString(L"结果已跨日", -1, g_fontTiny, RectF(wx, wy, ww, wh), &sf, &note);
         }
     } else if (!g_drawing && g_result == 0) {
-        /* DrawStudent 在名单为空时返回 0（不是 -1）。以前这种情况面板只剩个
-           标题，用户完全不知道发生了什么，这里给一句明确的话。 */
         SolidBrush eb(Color(230, 255, 200, 200));
         RectF er(ax, y + S(48.0f), rw, S(30.0f));
-        g.DrawString(L"名单为空 · 右键 → 管理登录", -1, g_fontTiny, er, &sf, &eb);
+        g.DrawString(L"无可抽学生 · 请检查名单和本科权重", -1, g_fontTiny, er, &sf, &eb);
     }
 }
 
@@ -603,6 +617,12 @@ static void DrawPanel(Graphics &g)
    常驻状态条：贴在球下方，显示 当前科目 · 第几节 · 时间
    面板收起时也能随时看到现在按哪一科加权。
    --------------------------------------------------------------------- */
+static std::wstring LivePeriodLabel()
+{
+    if (g_curPeriod >= 0) return PeriodLabel(g_curPeriod);
+    if (!g_tempSubject.empty()) return L"待上" + PeriodLabel(g_tempSlot.period);
+    return L"无课";
+}
 static void DrawStrip(Graphics &g)
 {
     if (!g_fontTiny) return;
@@ -614,10 +634,9 @@ static void DrawStrip(Graphics &g)
     tm[15] = 0;
 
     std::wstring txt = g_curSubject;
-    txt += (g_curPeriod >= 0) ? (L" · " + PeriodLabel(g_curPeriod)) : L" · 无课";
+    txt += L" · " + LivePeriodLabel();
     txt += L" · ";
     txt += tm;
-    if (!g_data.lockedSubject.empty()) txt += L" · 手动";
     if (!g_tempSubject.empty()) txt += L" · 本节";         /* 临时覆盖，下一节自动恢复 */
 
     RectF meas;
@@ -949,7 +968,7 @@ static void DrawLottery(Graphics &g)
     }
 
     /* ---------- 6. 结果：号码弹入 → 姓名 → 徽标 ---------- */
-    if (t > 0.62f && g_result >= 0) {
+    if (t > 0.62f && g_result > 0) {
         float rp = Clamp01((t - 0.62f) / 0.42f);
         float sc = EaseOutBack(rp);
         if (sc > 1.25f) sc = 1.25f;
@@ -1002,9 +1021,7 @@ static void DrawLottery(Graphics &g)
         StringFormat sf;
         sf.SetAlignment(StringAlignmentCenter);
         sf.SetLineAlignment(StringAlignmentCenter);
-        std::wstring top = g_curSubject;
-        if (g_curPeriod >= 0) top += L" · " + PeriodLabel(g_curPeriod);
-        top += L" · 抽奖";
+        const std::wstring top = g_resultCaption + L" · 抽奖";
         SolidBrush tb(Color(175, 160, 195, 235));
         RectF tr2(0.0f, ch * 0.055f, cw, S(24.0f));
         g.DrawString(top.c_str(), -1, g_fontSmall, tr2, &sf, &tb);
@@ -1065,29 +1082,36 @@ static void Render()
    5) 位置记忆
    --------------------------------------------------------------------- */
 static const WCHAR *REG_PATH = L"Software\\ChouXuehao";
+static void SaveDataWithFeedback()
+{
+    while (!Data_Save()) {
+        if (MessageBoxW(g_hwnd, L"无法写入点名数据文件。请检查目录写权限、文件占用和剩余空间，然后重试。\n取消后，本次修改仍未写入数据文件。",
+                        L"抽学号 · 保存失败", MB_ICONWARNING | MB_RETRYCANCEL) != IDRETRY) return;
+    }
+}
+
+static bool ReadPositionDword(HKEY key, const wchar_t *name, DWORD &value)
+{
+    DWORD type = 0, size = sizeof(value);
+    return RegQueryValueExW(key, name, NULL, &type, (BYTE*)&value, &size) == ERROR_SUCCESS &&
+           type == REG_DWORD && size == sizeof(value);
+}
 static void LoadPos()
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    /* 默认出生点：屏幕右下角附近。默认方向 flip=true（面板往左弹），
-       球贴窗口右缘，落在屏幕右侧贴边 24px 处；读注册表后会被覆盖。 */
-    g_winX = vx + vw - g_W - S(24);
-    g_winY = vy + vh * 3 / 5;
+    const POINT primary = {0, 0};
+    const RECT work = WorkAreaAt(primary);
+    const int inset = S((float)(L_BALL_PAD + L_BALL / 2 + 24));
     g_flip = true;
+    g_winX = FitCenter(work.right, work.left, work.right, inset, inset) - S(BallCX());
+    g_winY = work.top + (work.bottom - work.top) * 3 / 5 - S(BallCY());
 
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        DWORD sz = sizeof(DWORD), type = 0, val = 0;
-        sz = sizeof(DWORD);
-        if (RegQueryValueExW(k, L"x", 0, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS) g_winX = (int)val;
-        sz = sizeof(DWORD);
-        if (RegQueryValueExW(k, L"y", 0, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS) g_winY = (int)val;
-        sz = sizeof(DWORD); val = 0;
-        if (RegQueryValueExW(k, L"flip", 0, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS) g_flip = (val != 0);
-        sz = sizeof(DWORD); val = AUTO_HIDE_MS;
-        if (RegQueryValueExW(k, L"hide_ms", 0, &type, (BYTE*)&val, &sz) == ERROR_SUCCESS) g_hideMs = val;
+        DWORD value = 0;
+        if (ReadPositionDword(k, L"x", value)) g_winX = (int)value;
+        if (ReadPositionDword(k, L"y", value)) g_winY = (int)value;
+        if (ReadPositionDword(k, L"flip", value)) g_flip = value != 0;
+        if (ReadPositionDword(k, L"hide_ms", value) && value <= (DWORD)INT_MAX) g_hideMs = value;
         RegCloseKey(k);
     }
 
@@ -1098,102 +1122,159 @@ static void LoadPos()
         g_hideMs = (DWORD)g_data.hideMs;
     } else {
         g_data.hideMs = (int)g_hideMs;
-        Data_Save();
+        g_dataDirty = true;
+        SaveDataWithFeedback();
     }
 }
+static bool WritePositionDword(HKEY key, const wchar_t *name, DWORD value)
+{
+    return RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE*)&value, sizeof(value)) == ERROR_SUCCESS;
+}
+
 static void SavePos()
 {
-    HKEY k;
-    DWORD disp = 0;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, NULL, 0, KEY_WRITE, NULL, &k, &disp) == ERROR_SUCCESS) {
-        DWORD vx = (DWORD)g_winX, vy = (DWORD)g_winY;
-        RegSetValueExW(k, L"x", 0, REG_DWORD, (const BYTE*)&vx, sizeof(vx));
-        RegSetValueExW(k, L"y", 0, REG_DWORD, (const BYTE*)&vy, sizeof(vy));
-        DWORD vf = (DWORD)(g_flip ? 1 : 0);
-        RegSetValueExW(k, L"flip", 0, REG_DWORD, (const BYTE*)&vf, sizeof(vf));
-        RegSetValueExW(k, L"hide_ms", 0, REG_DWORD, (const BYTE*)&g_hideMs, sizeof(g_hideMs));
-        RegCloseKey(k);
+    const BallPosition position = g_collapsed ? g_expandedPos : BallPosition{
+        g_big ? g_winXSave : g_winX, g_big ? g_winYSave : g_winY, g_flip};
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        const bool saved = WritePositionDword(key, L"x", (DWORD)position.x) &&
+                           WritePositionDword(key, L"y", (DWORD)position.y) &&
+                           WritePositionDword(key, L"flip", position.flip ? 1 : 0) &&
+                           WritePositionDword(key, L"hide_ms", g_hideMs);
+        const LONG closed = RegCloseKey(key);
+        if (saved && closed == ERROR_SUCCESS) return;
     }
+    MessageBoxW(g_hwnd, L"未能完整保存浮窗位置和设置。请检查当前用户的注册表写权限。",
+                L"抽学号 · 保存失败", MB_ICONWARNING | MB_OK);
+}
+
+static void ApplyHideMs(DWORD value)
+{
+    if (value > (DWORD)INT_MAX) {
+        MessageBoxW(g_hwnd, L"停留时间过长，请输入较小的值。", L"面板停留时间", MB_ICONWARNING | MB_OK);
+        return;
+    }
+    g_hideMs = value;
+    g_resultTime = GetTickCount();
+    g_data.hideMs = (int)value;
+    g_dataDirty = true;
+    SaveDataWithFeedback();
+    SavePos();
+    Render();
 }
 static void ClampPos()
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-    if (g_collapsed) {
-        /* 收起态：窗口大部分是透明的、允许伸出屏外，只约束把手中心贴屏幕边缘。
-           这样把手真正贴边，而不是浮在球原来的（可能在屏幕中间的）位置。 */
-        int halfW = S((float)L_HANDLE_W) / 2;
-        int cx = g_winX + S(BallCX());     /* 把手中心屏幕 X */
-        int lo = vx + halfW + S(2.0f);
-        int hi = vx + vw - halfW - S(2.0f);
-        if (cx < lo) cx = lo;
-        if (cx > hi) cx = hi;
-        g_winX = cx - S(BallCX());
-    } else {
-        /* 展开态：窗口整体在屏内即可（球贴窗口一侧，因此左右都能到屏幕边缘） */
-        if (g_winX < vx) g_winX = vx;
-        if (g_winX > vx + vw - g_W) g_winX = vx + vw - g_W;
+    const POINT ball = BallScreenPoint();
+    const RECT work = WorkAreaAt(ball);
+    const int width = work.right - work.left, height = work.bottom - work.top;
+    if (g_big) {
+        g_winX = work.left + (width - g_W) / 2;
+        g_winY = work.top + (height - g_H) / 2;
+        return;
     }
 
-    /* 纵向以球为准：球可贴屏幕上缘（上方留 4px 呼吸），状态条不能出下缘。
-       球贴近顶部时窗口会有一部分伸到屏幕上方（透明区域，无影响）。 */
-    int ballY   = g_winY + S(BallCY());
-    int ballMin = vy + S((float)L_BALL / 2.0f) + S(4.0f);
-    int ballMax = vy + vh - S((float)L_H - BallCY());
-    if (ballY < ballMin) ballY = ballMin;
-    if (ballY > ballMax) ballY = ballMax;
-    g_winY = ballY - S(BallCY());
+    int centerX, centerY;
+    if (g_collapsed) {
+        g_flip = OnRightHalf(ball.x, work);
+        const int insetX = (S((float)L_HANDLE_W) + 1) / 2 + S(2.0f);
+        const int insetY = (S((float)L_HANDLE_H) + 1) / 2 + S(2.0f);
+        centerX = FitCenter(g_flip ? work.right : work.left, work.left, work.right, insetX, insetX);
+        centerY = FitCenter(ball.y, work.top, work.bottom, insetY, insetY);
+    } else {
+        const int radius = (S((float)L_BALL) + 1) / 2;
+        const int stripSide = S((float)(L_BALL_PAD + L_BALL / 2));
+        const int panelSide = S((float)(L_PANEL_W + L_GAP + L_BALL / 2));
+        const bool roomForPanel = width >= stripSide + panelSide;
+        centerX = FitCenter(ball.x, work.left, work.right,
+                            roomForPanel ? (g_flip ? panelSide : stripSide) : radius,
+                            roomForPanel ? (g_flip ? stripSide : panelSide) : radius);
+        const int above = radius + S(4.0f), below = S((float)L_H) - S(BallCY());
+        const bool roomForStrip = height >= above + below;
+        centerY = FitCenter(ball.y, work.top, work.bottom,
+                            roomForStrip ? above : radius, roomForStrip ? below : radius);
+    }
+    g_winX = centerX - S(BallCX());
+    g_winY = centerY - S(BallCY());
 }
 
-/* ---------------------------------------------------------------------
-   6) 抽取逻辑（完整保留原算法：srand(time(0)); sleep(1); m=rand()%N;）
-      这里用主循环计时器替代 sleep，避免卡界面：
-        - 点击时执行 srand(time(0));
-        - 1000ms 后执行 m = rand()%N;
-   --------------------------------------------------------------------- */
-/* 当前所处节次；若正在课间 / 课前，则返回下一个即将开始的节次（找不到返回 -1） */
-static int CurrentOrNextPeriod()
+static int ActiveSpecialDay(const SYSTEMTIME &now)
 {
-    int p = -1;
-    SubjectByClock(&p);
-    if (p >= 0) return p;
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    int nowMin = st.wHour * 60 + st.wMinute;
-    int best = -1, bestStart = -1;
-    for (size_t i = 0; i < g_data.slots.size(); ++i) {
-        int s0 = g_data.slots[i].startMin;
-        if (s0 > nowMin && (bestStart < 0 || s0 < bestStart)) {
-            bestStart = s0;
-            best      = g_data.slots[i].period;
+    const int day = g_data.specialDay;
+    return day >= 1 && day <= 7 && g_data.specialDate == Data_LocalDateKey(now) ? day : 0;
+}
+
+static size_t CurrentOrNextSlot(int minute)
+{
+    size_t next = g_data.slots.size();
+    for (size_t index = 0; index < g_data.slots.size(); ++index) {
+        const auto &slot = g_data.slots[index];
+        if (slot.period < 0 || slot.startMin >= slot.endMin || minute >= slot.endMin) continue;
+        if (minute >= slot.startMin) return index;
+        if (next == g_data.slots.size() || slot.startMin < g_data.slots[next].startMin) next = index;
+    }
+    return next;
+}
+
+static bool BindTempSubject(const std::wstring &subject)
+{
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    const int minute = now.wHour * 60 + now.wMinute;
+    const size_t index = CurrentOrNextSlot(minute);
+    if (index == g_data.slots.size()) {
+        g_tempSubject.clear();
+        return false;
+    }
+    const auto &slot = g_data.slots[index];
+    g_tempSlot = LessonBinding{Data_LocalDateKey(now), slot.period, slot.startMin, slot.endMin,
+                               minute < slot.startMin ? minute : slot.startMin};
+    g_tempSubject = subject;
+    return true;
+}
+
+static void RefreshSubject(const SYSTEMTIME &now)
+{
+    int period = -1;
+    std::wstring subject = CurrentSubject(&period);
+    g_curDate = Data_LocalDateKey(now);
+    if (!g_tempSubject.empty()) {
+        const int minute = now.wHour * 60 + now.wMinute;
+        const size_t index = CurrentOrNextSlot(minute);
+        if (g_curDate != g_tempSlot.date || minute < g_tempSlot.validFromMin || minute >= g_tempSlot.endMin ||
+            index == g_data.slots.size() || g_data.slots[index].period != g_tempSlot.period ||
+            g_data.slots[index].startMin != g_tempSlot.startMin || g_data.slots[index].endMin != g_tempSlot.endMin) {
+            g_tempSubject.clear();
+        } else {
+            subject = g_tempSubject;
+            if (minute >= g_tempSlot.startMin) g_tempSlot.validFromMin = g_tempSlot.startMin;
         }
     }
-    return best;
+    g_curSubject = subject.empty() ? L"通用" : subject;
+    g_curPeriod = period;
+    g_specialActive = ActiveSpecialDay(now) != 0 || IsSundayAfternoon();
 }
 
-/* 按本机时间（或手动锁定）重算当前科目 */
 static void RefreshSubject()
 {
-    int p = 0;
-    std::wstring s = CurrentSubject(&p);
-    /* 「当堂科目」临时覆盖：只作用于绑定的那一节；一进入下一节就自动失效、恢复课表 */
-    if (!g_tempSubject.empty()) {
-        if (p >= 0 && p != g_tempPeriod) {
-            g_tempSubject.clear();          /* 下一节了 -> 自动恢复 */
-            g_tempPeriod = -1;
-        } else {
-            s = g_tempSubject;              /* 本节内（或课间等待本节）生效 */
-        }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    RefreshSubject(now);
+}
+
+static void CaptureDrawContext(const SYSTEMTIME &now)
+{
+    RefreshSubject(now);
+    g_resultDate = g_curDate;
+    g_resultSubject = g_curSubject;
+    wchar_t clockText[8] = {};
+    _snwprintf(clockText, 7, L"%02d:%02d", now.wHour, now.wMinute);
+    g_resultCaption = g_resultSubject + L" · " + LivePeriodLabel() + L" · " + clockText;
+    if (g_specialActive) {
+        g_resultCaption += L" · 特殊";
+        const int day = ActiveSpecialDay(now);
+        if (day) g_resultCaption += L"(周" + IntToW(day) + L")";
     }
-    if (s.empty()) s = L"通用";
-    /* 按科目去重：不同科目的已抽名单各自保留，换科目/换节不再清零，
-       这样同一科目当天多节课都会避开已抽过的人（除非该科目所有人都抽过了）。 */
-    g_curSubject = s;
-    g_curPeriod  = p;
-    g_specialActive = (g_data.specialDay > 0) || IsSundayAfternoon();
+    if (!g_tempSubject.empty()) g_resultCaption += L" · 本节";
 }
 
 /* ---------------------------------------------------------------------
@@ -1268,7 +1349,8 @@ static bool RefreshCollapse()
 
     /* 换节：本节手动展开的强制标记作废，下一节按偏好重新判定。
        （手动收起 g_manualCollapsed 不随换节失效，直到手动展开或重启。） */
-    if (g_collapsePeriod != g_curPeriod) {
+    if (g_collapseDate != g_curDate || g_collapsePeriod != g_curPeriod) {
+        g_collapseDate = g_curDate;
         g_collapsePeriod = g_curPeriod;
         g_collapseForced = false;
     }
@@ -1289,17 +1371,17 @@ static bool RefreshCollapse()
         /* 展开：球回到收起前的屏幕位置 */
         RestoreBallFromEdge();
     }
-    g_collapsed = want;
     return true;
 }
 
 /* 点把手 / 右键菜单抽签：本节强制把整颗球放出来 */
 static void OpenCollapsedForThisPeriod()
 {
-    if (g_collapsed) RestoreBallFromEdge();   /* 球从边缘回到收起前的位置 */
-    g_collapsed       = false;
-    g_collapseForced  = true;      /* 本节内不再被按科目的自动判定收起 */
-    g_collapsePeriod  = g_curPeriod;
+    RefreshSubject();
+    if (g_collapsed) RestoreBallFromEdge();
+    g_collapseForced = true;
+    g_collapseDate = g_curDate;
+    g_collapsePeriod = g_curPeriod;
     g_manualCollapsed = false;     /* 手动展开 = 取消手动收起 */
 }
 
@@ -1308,7 +1390,9 @@ static void StartDraw()
     if (g_drawing || g_lotteryAnim) return;
     if (g_collapsed) OpenCollapsedForThisPeriod();   /* 收起态下抽签先展开整颗球 */
     UpdateFlip();                  /* 按球当前位置确定面板往哪边弹 */
-    RefreshSubject();              /* 抽之前再确认一次当前科目（随机种子在 DrawStudent 内播种） */
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    CaptureDrawContext(now);
     g_drawing   = true;
     g_result    = -1;
     SetPanelTarget(1);
@@ -1320,12 +1404,18 @@ static void StartDraw()
 
 static void FinishDraw()
 {
-    g_result = DrawStudent(g_curSubject, &g_drawnBySubject[g_curSubject]);  /* 按当前科目权重抽取，排除该科目当天已抽 */
-    if (g_result > 0) g_drawnBySubject[g_curSubject].insert(g_result);
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    if (Data_LocalDateKey(now) != g_resultDate) CaptureDrawContext(now);
+    const int sid = DrawStudent(g_resultSubject, NULL);
+    g_result = sid > 0 ? sid : 0;
     g_drawing    = false;
     SetPanelTarget(1);
     g_resultTime = GetTickCount();
-    if (g_lotteryMode) EnterLottery();     /* 抽奖模式：进入扭蛋动画 */
+    if (g_lotteryMode && g_result > 0) {
+        EnterLottery();
+        if (g_big) ClampPos();
+    }
 }
 
 static void ClosePanel()
@@ -1380,12 +1470,11 @@ static void OnFrame()
         g_lastClock = GetTickCount();
         std::wstring oldSub = g_curSubject;
         int          oldPer = g_curPeriod;
-        RefreshSubject();
-
         SYSTEMTIME st;
         GetLocalTime(&st);
-        std::wstring key = g_curSubject + L"|" + IntToW(g_curPeriod) + L"|"
-                         + IntToW(st.wHour * 60 + st.wMinute);
+        RefreshSubject(st);
+        std::wstring key = g_curSubject + L"|" + IntToW(g_curPeriod) + L"|" + IntToW(g_curDate)
+                         + L"|" + IntToW(st.wHour * 60 + st.wMinute) + (g_tempSubject.empty() ? L"" : L"|本节");
         if (key != g_stripKey) { g_stripKey = key; changed = true; }
         if (oldSub != g_curSubject || oldPer != g_curPeriod) changed = true;
     }
@@ -1415,11 +1504,11 @@ static void OnFrame()
     /* 抽奖动画进行中：推进粒子，到时退出大窗 */
     if (g_lotteryAnim) {
         UpdateLotteryParticles(dt);
-        float lt = (float)(nowF - g_lotteryStart) / 1000.0f;
-        if (lt > LOTTERY_SEC) { ExitLottery(); ClosePanel(); }
+        float lt = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
+        if (lt > LOTTERY_SEC) { ExitLottery(); ClampPos(); ClosePanel(); }
         changed = true;
     }
-    if (!g_lotteryAnim && !g_drawing && g_result >= 0 && g_target == 1 &&
+    if (!g_lotteryAnim && !g_drawing && g_target == 1 &&
         g_hideMs > 0 && GetTickCount() - g_resultTime >= g_hideMs) {
         ClosePanel();
         changed = true;
@@ -1593,6 +1682,10 @@ static bool AskHideMs(DWORD cur, DWORD *out)
 
 static void ShowMenu()
 {
+    SYSTEMTIME menuTime;
+    GetLocalTime(&menuTime);
+    RefreshSubject(menuTime);
+    const int specialDay = ActiveSpecialDay(menuTime);
     POINT pt;
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
@@ -1622,11 +1715,11 @@ static void ShowMenu()
        两者都无需登录 */
     HMENU spm = CreatePopupMenu();
     static const wchar_t *kWd[] = { L"周一", L"周二", L"周三", L"周四", L"周五", L"周六", L"周日" };
-    AppendMenuW(spm, MF_STRING | (g_data.specialDay == 0 ? MF_CHECKED : 0),
+    AppendMenuW(spm, MF_STRING | (specialDay == 0 ? MF_CHECKED : 0),
                 210, L"跟随实际日期");
     AppendMenuW(spm, MF_SEPARATOR, 0, NULL);
     for (int d = 1; d <= 7; ++d) {
-        UINT f = MF_STRING | (g_data.specialDay == d ? MF_CHECKED : 0);
+        UINT f = MF_STRING | (specialDay == d ? MF_CHECKED : 0);
         AppendMenuW(spm, f, 210 + (UINT)d, kWd[d - 1]);
     }
     AppendMenuW(spm, MF_SEPARATOR, 0, NULL);
@@ -1649,7 +1742,7 @@ static void ShowMenu()
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)spm, L"特殊模式（手动课表·当堂科目）");
 
     AppendMenuW(menu, MF_STRING | (g_lotteryMode ? MF_CHECKED : 0), 5, L"抽奖模式");
-    AppendMenuW(menu, MF_STRING, 6, L"重置已抽名单（按科目）");
+    AppendMenuW(menu, MF_STRING, 6, L"重置所有科目的已抽记录");
     AppendMenuW(menu, MF_STRING | (Data_AutoStartIsOn() ? MF_CHECKED : 0), 7, L"开机自动启动");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -1665,7 +1758,7 @@ static void ShowMenu()
     if (cmd == 1) {
         StartDraw();
     } else if (cmd == 2) {
-        if (g_lotteryAnim) ExitLottery();
+        if (g_lotteryAnim) { ExitLottery(); ClampPos(); }
         ClosePanel();
     } else if (cmd == 330) {
         /* 手动收起：把手贴到就近屏幕边缘；跨节保持，直到手动展开或重启 */
@@ -1680,55 +1773,49 @@ static void ShowMenu()
         Admin_Open(g_hwnd);
     } else if (cmd == 4) {
         DestroyWindow(g_hwnd);
-    } else if (cmd == 210) {
-        g_data.specialDay = 0;
-        Data_Save();
-        RefreshSubject();
-        Render();
-    } else if (cmd > 210 && cmd <= 217) {
-        g_data.specialDay = cmd - 210;          /* 1..7 = 沿用该天课表 */
-        Data_Save();
+    } else if (cmd >= 210 && cmd <= 217) {
+        Data_SetSpecialDay(cmd - 210);
+        SaveDataWithFeedback();
         RefreshSubject();
         Render();
     } else if (cmd == 220) {
         g_tempSubject.clear();                  /* 当堂科目：取消临时覆盖，跟随课表 */
-        g_tempPeriod = -1;
         RefreshSubject();
         Render();
     } else if (cmd >= 400 && cmd < 400 + 1000) {   /* 当堂科目（菜单里的命令号见 ShowMenu） */
         size_t idx = (size_t)(cmd - 400);           /* 临时指定这一节上什么课 */
         if (idx < g_data.subjects.size()) {
-            g_tempSubject = g_data.subjects[idx];
-            g_tempPeriod  = CurrentOrNextPeriod();   /* 绑定到当前这一节（课间则绑下一节） */
+            if (!BindTempSubject(g_data.subjects[idx])) {
+                MessageBoxW(g_hwnd, L"今天已没有正在上或即将开始的课，未指定当堂科目。",
+                            L"当堂科目", MB_ICONINFORMATION | MB_OK);
+            }
             RefreshSubject();
             Render();
         }
     } else if (cmd == 320) {
         DWORD got = g_hideMs;
         if (AskHideMs(g_hideMs, &got)) {
-            g_hideMs     = got;
-            g_resultTime = GetTickCount();     /* 改完从当前时刻重新计时 */
-            SavePos();                         /* 位置与设置一起存，重启后仍生效 */
-            /* 关键一步：写进数据文件跟着 exe 走，还原软件重启清不掉注册表也无所谓 */
-            g_data.hideMs = (int)g_hideMs;
-            Data_Save();
-            Render();
+            ApplyHideMs(got);
         }
     } else if (cmd == 5) {
         g_lotteryMode = !g_lotteryMode;
         Render();
     } else if (cmd == 6) {
-        g_drawnBySubject.clear();
+        Data_ResetDraws();
         Render();
     } else if (cmd == 7) {
-        Data_AutoStartSet(!Data_AutoStartIsOn());
+        const bool enable = !Data_AutoStartIsOn();
+        const bool changed = Data_AutoStartSet(enable) && Data_AutoStartIsOn() == enable;
+        const wchar_t *message = changed ? (enable ? L"已启用开机自动启动。" : L"已关闭开机自动启动。")
+                                         : L"未能更改开机自动启动。请检查当前用户的注册表权限和系统策略。";
+        MessageBoxW(g_hwnd, message, L"开机自动启动", MB_OK | (changed ? MB_ICONINFORMATION : MB_ICONWARNING));
         Render();
     }
 }
 
 static bool HitWrong(int x, int y)
 {
-    if (g_result < 0 || g_drawing || g_lotteryAnim) return false;
+    if (g_result <= 0 || g_resultDate != g_curDate || g_drawing || g_lotteryAnim || !g_target) return false;
     if (g_progress < 0.9) return false;          /* 面板未完全展开不响应 */
     float wx, wy, ww, wh; WrongBtnRect(wx, wy, ww, wh);
     return x >= wx - S(2) && x <= wx + ww + S(2) && y >= wy && y <= wy + wh;
@@ -1768,8 +1855,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_pressWrong || g_pressClose) Render();   /* 立即画出按下效果 */
         if (g_downBall) CaptureFocusOnBallDown();     /* 记住点球前的前台程序，抽完归还焦点 */
         GetCursorPos(&g_ptDown);
-        g_winStartX = g_winX;
-        g_winStartY = g_winY;
+        g_dragBallStart = BallScreenPoint();
         if (g_downBall) SetCapture(hwnd);
         return 0;
     }
@@ -1783,15 +1869,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_mouseDown && g_dragging) {
             POINT p;
             GetCursorPos(&p);
-            g_winX = g_winStartX + (p.x - g_ptDown.x);
-            g_winY = g_winStartY + (p.y - g_ptDown.y);
-            int beforeFlipX = g_winX, beforeFlipY = g_winY;
-            UpdateFlip();                     /* 跨中线时换向：窗口平移，球跟手不跳 */
-            /* 只把「换向造成的位移」补进拖动基准；
-               鼠标增量绝不能吸收，否则每帧位移翻倍、球会一路飞向屏幕边缘 */
-            g_winStartX += g_winX - beforeFlipX;
-            g_winStartY += g_winY - beforeFlipY;
-            ClampPos();
+            g_winX = g_dragBallStart.x + (p.x - g_ptDown.x) - S(BallCX());
+            g_winY = g_dragBallStart.y + (p.y - g_ptDown.y) - S(BallCY());
+            UpdateFlip();
             Render();
         }
         return 0;
@@ -1819,11 +1899,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         ClosePanel();    /* 右上角叉叉：关掉面板 */
                         Render();
                     } else if (HitWrong(x, y)) {
-                        Data_BumpWrong(g_curSubject, g_result);   /* 答错加权（封顶 8.0） */
-                        /* 答错的人本堂课允许再被抽到（给他补答机会）：
-                           从该科目的已抽名单里移除，重新回到候选池；
-                           同时他的权重已 +1，比别人更容易被抽中。 */
-                        if (g_result > 0) g_drawnBySubject[g_curSubject].erase(g_result);
+                        SYSTEMTIME now;
+                        GetLocalTime(&now);
+                        if (Data_LocalDateKey(now) == g_resultDate) {
+                            Data_BumpWrong(g_resultSubject, g_result);
+                            if (g_dataDirty) SaveDataWithFeedback();
+                        } else {
+                            RefreshSubject(now);
+                            MessageBoxW(hwnd, L"结果已跨日，未调整权重或今天的已抽记录。",
+                                        L"答错加权", MB_ICONINFORMATION | MB_OK);
+                        }
                         Render();
                     } else {
                         ClosePanel();    /* 点面板空白处：收起 */
@@ -1866,8 +1951,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     }
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        if (g_hwnd == hwnd && (msg == WM_DISPLAYCHANGE || wParam == SPI_SETWORKAREA)) {
+            UpdateFlip();
+            Render();
+        }
+        break;
     case WM_DESTROY:
-        if (!g_big) SavePos();     /* 大窗模式下 g_winX 是大窗位置，别记进去 */
+        SavePos();
         PostQuitMessage(0);
         return 0;
     }
@@ -1924,7 +2016,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 
     /* 加载数据：优先 exe 同目录的 chouxuehao-data.txt；
        没有就找 exe 里的固化快照；再没有就用预置示例数据并自动写出文件。 */
-    Data_Bootstrap();
+    if (!Data_Bootstrap()) {
+        TimerPrecision(false);
+        MessageBoxW(NULL, L"无法读取或初始化点名数据，程序未启动。请检查 chouxuehao-data.txt 和目录权限。如需恢复，请先保留原文件，再检查 .bak 备份。",
+                    L"抽学号 · 数据加载失败", MB_ICONERROR | MB_OK);
+        return 1;
+    }
 
     GdiplusStartupInput gsi;
     ULONG_PTR token = 0;
@@ -1954,7 +2051,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 
     LoadPos();
     ClampPos();
-    UpdateFlip();      /* 归一化：保证「记住的位置」与「面板方向」一致（球停在原处） */
 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -1995,51 +2091,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
     ShowWindow(g_hwnd, SW_SHOWNA);
     Render();
 
-    /* 内部预览开关：--preview-lottery 启动即播放一次抽奖动画（调试/截图用） */
-    if (wcsstr(GetCommandLineW(), L"--preview-lottery")) {
-        g_result     = 12;
-        g_progress   = 1.0;
-        g_target     = 1;
-        g_resultTime = GetTickCount();
-        EnterLottery();
-        Render();
-    }
-    if (wcsstr(GetCommandLineW(), L"--preview-top")) {
-        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        g_winY = vy - 200;                 /* 故意给到屏幕外，由 ClampPos 收上去 */
-        ClampPos();
-        g_result     = 12;
-        g_progress   = 1.0;
-        g_target     = 1;
-        g_resultTime = GetTickCount();
-        Render();
-    }
-    /* 内部预览：验证面板弹向。--preview-right 球贴右缘（面板应向左），--preview-left 球贴左缘 */
-    if (wcsstr(GetCommandLineW(), L"--preview-right") ||
-        wcsstr(GetCommandLineW(), L"--preview-left")) {
-        bool right = (wcsstr(GetCommandLineW(), L"--preview-right") != NULL);
-        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        g_flip = right;
-        g_winX = right ? (vx + vw - g_W) : vx;
-        g_winY = 300;
-        g_result     = 12;
-        g_progress   = 1.0;
-        g_target     = 1;
-        g_resultTime = GetTickCount();
+    const wchar_t *args = GetCommandLineW();
+    const bool previewLottery = wcsstr(args, L"--preview-lottery") != NULL;
+    const bool previewTop = wcsstr(args, L"--preview-top") != NULL;
+    const bool previewRight = wcsstr(args, L"--preview-right") != NULL;
+    const bool previewLeft = wcsstr(args, L"--preview-left") != NULL;
+    if (previewLottery || previewTop || previewRight || previewLeft) {
+        if (g_collapsed) OpenCollapsedForThisPeriod();
+        const RECT work = WorkAreaAt(BallScreenPoint());
+        if (previewRight || previewLeft) {
+            g_flip = previewRight;
+            g_winX = (previewRight ? work.right - 1 : work.left) - S(BallCX());
+            g_winY = work.top + (work.bottom - work.top) / 2 - S(BallCY());
+        }
+        if (previewTop) g_winY = work.top - S(BallCY());
+        const bool previousMode = g_lotteryMode;
+        g_lotteryMode = previewLottery;
+        StartDraw();
+        g_progress = 1.0;
+        g_animDur = 0;
+        FinishDraw();
+        g_lotteryMode = previousMode;
         Render();
     }
 
     /* 内部预览：--preview-hidems 启动即弹出「面板停留时间」输入框（调试/截图用）。
        确定后走与右键菜单(cmd 320)完全相同的保存链路，保证回归测试测到真路径。 */
     if (wcsstr(GetCommandLineW(), L"--preview-hidems")) {
-        DWORD d = g_hideMs;
-        if (AskHideMs(g_hideMs, &d) && d != g_hideMs) {
-            g_hideMs     = d;
-            g_resultTime = GetTickCount();
-            g_data.hideMs = (int)g_hideMs;
-            Data_Save();
-        }
+        DWORD value = g_hideMs;
+        if (AskHideMs(g_hideMs, &value)) ApplyHideMs(value);
     }
 
     /* 内部预览：--preview-admin 启动即打开管理界面（调试/截图用） */
