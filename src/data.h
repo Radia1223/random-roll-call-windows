@@ -126,6 +126,8 @@ std::wstring TrimW(const std::wstring &s);
 std::vector<std::wstring> SplitW(const std::wstring &s, const wchar_t *seps);
 std::wstring IntToW(int v);
 std::wstring DoubleToW(double v, int decimals);
+std::wstring ClockText(int hour, int minute, int second = -1);
+std::wstring WeightText(double value);  /* 与权重输入、持久化一致的可往返显示 */
 std::wstring ExeDir();
 std::wstring JoinPath(const std::wstring &dir, const std::wstring &name);
 bool         FileExists(const std::wstring &p);

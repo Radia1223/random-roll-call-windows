@@ -137,10 +137,7 @@ static std::wstring NowText()
 {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t b[32];
-    _snwprintf(b, 31, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
-    b[31] = 0;
-    return b;
+    return ClockText(st.wHour, st.wMinute, st.wSecond);
 }
 
 static std::wstring GetText(HWND h)
@@ -770,16 +767,6 @@ static int LvSelSid()
     it.iItem = sel;
     if (!ListView_GetItem(hLv, &it)) return -1;
     return (int)it.lParam;
-}
-
-static std::wstring WeightText(double value)
-{
-    std::wstring standard = DoubleToW(value, 2);
-    double parsed;
-    if (Data_ParseWeight(standard, parsed) && parsed == value) return standard;
-    wchar_t exact[64] = {0};
-    _snwprintf(exact, 63, L"%.17g", value);
-    return exact;
 }
 
 static bool CanEditWeight()

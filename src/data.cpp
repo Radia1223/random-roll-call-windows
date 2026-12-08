@@ -105,22 +105,35 @@ std::vector<std::wstring> SplitW(const std::wstring &s, const wchar_t *seps)
     return out;
 }
 
-std::wstring IntToW(int v)
+std::wstring IntToW(int value)
 {
-    wchar_t buf[32];
-    _snwprintf(buf, 31, L"%d", v);
-    buf[31] = 0;
-    return buf;
+    // Avoid CRT-specific wide varargs; unsigned arithmetic also handles INT_MIN.
+    unsigned magnitude = value < 0 ? 0u - static_cast<unsigned>(value) : static_cast<unsigned>(value);
+    wchar_t digits[3 * sizeof(int) + 2];
+    wchar_t *end = digits + sizeof(digits) / sizeof(*digits), *p = end;
+    do { *--p = static_cast<wchar_t>(L'0' + magnitude % 10); magnitude /= 10; } while (magnitude);
+    if (value < 0) *--p = L'-';
+    return std::wstring(p, end);
 }
 
-std::wstring DoubleToW(double v, int decimals)
+std::wstring DoubleToW(double value, int decimals)
 {
-    wchar_t buf[64];
-    if (decimals <= 0) _snwprintf(buf, 63, L"%.0f", v);
-    else if (decimals == 1) _snwprintf(buf, 63, L"%.1f", v);
-    else _snwprintf(buf, 63, L"%.2f", v);
-    buf[63] = 0;
-    return buf;
+    std::wostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::fixed << std::setprecision(decimals <= 0 ? 0 : decimals == 1 ? 1 : 2) << value;
+    return text.str();
+}
+
+static std::wstring TwoDigits(int value)
+{
+    return (value >= 0 && value < 10 ? L"0" : L"") + IntToW(value);
+}
+
+std::wstring ClockText(int hour, int minute, int second)
+{
+    std::wstring text = TwoDigits(hour) + L":" + TwoDigits(minute);
+    if (second >= 0) text += L":" + TwoDigits(second);
+    return text;
 }
 
 std::wstring ExeDir()
@@ -177,10 +190,7 @@ static int ParseHHMM(const std::wstring &text, bool *ok, bool legacy = false)
 static std::wstring FmtHHMM(int min)
 {
     if (min < 0) min = 0;
-    wchar_t b[16];
-    _snwprintf(b, 15, L"%02d:%02d", min / 60, min % 60);
-    b[15] = 0;
-    return b;
+    return ClockText(min / 60, min % 60);
 }
 
 /* =====================================================================
@@ -557,7 +567,7 @@ bool Data_ParseWeight(const std::wstring &text, double &weight)
     return true;
 }
 
-static std::wstring WeightText(double value)
+std::wstring WeightText(double value)
 {
     std::wostringstream output;
     output.imbue(std::locale::classic());

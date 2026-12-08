@@ -629,9 +629,7 @@ static void DrawStrip(Graphics &g)
 
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t tm[16];
-    _snwprintf(tm, 15, L"%02d:%02d", st.wHour, st.wMinute);
-    tm[15] = 0;
+    const std::wstring tm = ClockText(st.wHour, st.wMinute);
 
     std::wstring txt = g_curSubject;
     txt += L" · " + LivePeriodLabel();
@@ -1266,8 +1264,7 @@ static void CaptureDrawContext(const SYSTEMTIME &now)
     RefreshSubject(now);
     g_resultDate = g_curDate;
     g_resultSubject = g_curSubject;
-    wchar_t clockText[8] = {};
-    _snwprintf(clockText, 7, L"%02d:%02d", now.wHour, now.wMinute);
+    const std::wstring clockText = ClockText(now.wHour, now.wMinute);
     g_resultCaption = g_resultSubject + L" · " + LivePeriodLabel() + L" · " + clockText;
     if (g_specialActive) {
         g_resultCaption += L" · 特殊";
@@ -1525,15 +1522,8 @@ static void OnFrame()
 static std::wstring HideText(DWORD ms)
 {
     if (ms == 0) return L"不自动收起";
-    /* 统一用 _snwprintf（带缓冲区长度的宽字符版本）。MSVC 的 swprintf 没有 size
-       参数、语义与 MinGW-w64 的 C99 版不同，混用容易换编译器就出问题。 */
-    wchar_t b[64];
-    if (ms >= 60000 && ms % 60000 == 0)
-        _snwprintf(b, 64, L"%u 分钟", (unsigned)(ms / 60000));
-    else
-        _snwprintf(b, 64, L"%u 秒", (unsigned)((ms + 999) / 1000));
-    b[63] = 0;                     /* _snwprintf 截断时不保证补 0 */
-    return std::wstring(b);
+    if (ms >= 60000 && ms % 60000 == 0) return IntToW(int(ms / 60000)) + L" 分钟";
+    return IntToW(int(ms / 1000 + (ms % 1000 != 0))) + L" 秒";
 }
 
 static const wchar_t *kTimeCls = L"ChouXuehaoTimeDlg";
@@ -1640,10 +1630,8 @@ static bool AskHideMs(DWORD cur, DWORD *out)
                                 px, py, ww, wh, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_timeDlg) return false;
 
-    wchar_t buf[32];
-    _snwprintf(buf, 32, L"%u", (unsigned)((cur + 999) / 1000));
-    buf[31] = 0;
-    SetWindowTextW(g_timeEdit, buf);
+    const std::wstring seconds = IntToW(int(cur / 1000 + (cur % 1000 != 0)));
+    SetWindowTextW(g_timeEdit, seconds.c_str());
     ShowWindow(g_timeDlg, SW_SHOW);
     UpdateWindow(g_timeDlg);
     /* 浮窗是 TOPMOST，会把普通置顶的输入框盖住：把浮窗垫到输入框下面。

@@ -168,7 +168,7 @@ int main()
         CHECK(0 == wcsicmp(buf, L"1"), "第一行学号 == 1");
         wchar_t prob[64] = {0};
         ListView_GetItemText(lv, 0, 3, prob, 63);
-        printf("       第1行概率列 = %ls\n", prob);
+        P("       第1行概率列 = ", prob);
         CHECK(wcslen(prob) > 0, "概率列已填充");
     }
     {
@@ -238,7 +238,7 @@ int main()
 
         wchar_t buf[64] = {0};
         ListView_GetItemText(lv, 0, 2, buf, 63);
-        printf("       第1行权重列 = %ls\n", buf);
+        P("       第1行权重列 = ", buf);
         double displayed = -1;
         CHECK(Data_ParseWeight(buf, displayed) && displayed == 0.0, "权重列刷新为零");
 
