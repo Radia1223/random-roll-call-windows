@@ -3,7 +3,7 @@
 // 复现方式：登录 -> 切课表 tab -> 点科目块 -> 向 admin 窗口发 NM_CLICK
 //（携带 ptAction=目标格中心）-> 断言格子文本 / 行标签 / 列标题。
 #include "admin.h"
-#include "data.h"
+#include "test_scratch.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -52,15 +52,19 @@ static void Expect(bool ok, const std::wstring &what)
 
 int main()
 {
-    Data_Bootstrap();
+    TestScratch scratch;
+    TestUserHive hive;
+    if (!hive.ready() || !scratch.bootstrap()) return 2;
     Admin_Open(NULL);
     HWND aw = Admin_Hwnd();
     if (!aw) { printf("FAIL: admin window not opened\n"); return 2; }
 
-    SetWindowTextW(GetDlgItem(aw, 1001), L"admin");
-    SetWindowTextW(GetDlgItem(aw, 1002), L"admin888");
+    SetWindowTextW(GetDlgItem(aw, 1001), g_data.superUser.c_str());
+    SetWindowTextW(GetDlgItem(aw, 1002), g_data.superPass.c_str());
     SendMessageW(aw, WM_COMMAND, MAKEWPARAM(1003, BN_CLICKED), 0);   /* 登录 */
-
+    if (!(GetWindowLongPtrW(GetDlgItem(aw, 1021), GWL_STYLE) & WS_VISIBLE)) {
+        printf("FAIL: 未进入超管视图\n"); DestroyWindow(aw); return 2;
+    }
     SendMessageW(aw, WM_COMMAND, MAKEWPARAM(1021, BN_CLICKED), 0);   /* 课表 tab */
     HWND g = GetDlgItem(aw, 1080);
     if (!g) { printf("FAIL: timetable grid not found\n"); return 2; }
@@ -103,8 +107,9 @@ int main()
     std::wstring b0 = CellText(g, bRow, bSub);
     PrintW(L"原始格子 早读×周六=「" + a0 + L"」 第1课×周日=「" + b0 + L"」");
     if (a0 != L"—" || b0 != L"—") {
-        printf("SKIP: target cells not empty, abort to protect data\n");
-        return 3;
+        printf("FAIL: 测试样本的周末目标格应为空\n");
+        DestroyWindow(aw);
+        return 1;
     }
 
     /* 1) 点科目块「语文」(palette 0) -> 点 早读×周六 */
@@ -125,7 +130,7 @@ int main()
     Expect(CellText(g, aRow, aSub) == L"—", L"擦除后 早读×周六 还原为 —");
     Expect(ClickCell(aw, g, bRow, bSub), L"ClickCell 擦除 第1课×周日");
     Expect(CellText(g, bRow, bSub) == L"—", L"擦除后 第1课×周日 还原为 —");
-
+    DestroyWindow(aw);
     if (g_fail == 0) printf("TTGRID_TRANSPOSE_ALL_PASS\n");
     else printf("TTGRID_TRANSPOSE_FAILED (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -4,7 +4,7 @@
 //  C) HiddenSubjectsBody -> Apply 往返一致
 //  D) 序列化文本里 [prefs] 段出现且包含已勾选科目；Data_Load 能读回
 #include "admin.h"
-#include "data.h"
+#include "test_scratch.h"
 #include <windows.h>
 #include <string>
 #include <stdio.h>
@@ -24,11 +24,8 @@ static bool Has(const std::wstring &s)
 
 int main()
 {
-    /* 用独立临时文件隔离，绝不碰真实 chouxuehao-data.txt */
-    std::wstring dir = L"D:\\WorkBuddy\\Claw\\chouxuehao-float\\src";
-    std::wstring tmp = dir + L"\\_test-prefs-data.txt";
-    DeleteFileW(tmp.c_str());
-    g_dataPath = tmp;
+    TestScratch scratch;
+    if (!scratch.bootstrap()) return 2;
 
     /* ---- A) 合法科目 + 注释 + 空行 ---- */
     bool ok = HiddenSubjectsApply(L"数学\n语文\n# 这是注释\n英语\n\n物理\n");
@@ -53,13 +50,11 @@ int main()
            L"HiddenSubjectsBody -> Apply 往返一致");
 
     /* ---- D) 落盘后重新加载，[prefs] 段能读回 ---- */
-    HiddenSubjectsApply(L"历史\n地理\n");
+    Expect(HiddenSubjectsApply(L"历史\n地理\n"), L"应用待重读的偏好成功");
+    g_data.hiddenSubjects.clear();
     Expect(Data_Load(), L"从临时文件重新加载成功");
     Expect(g_data.hiddenSubjects.size() == 2 && Has(L"历史") && Has(L"地理"),
            L"[prefs] 段落盘后 Data_Load 读回一致");
-
-    DeleteFileW(tmp.c_str());
-    DeleteFileW((tmp + L".bak").c_str());
 
     if (g_fail == 0) printf("PREFS_PASS\n");
     else printf("PREFS_FAILED (%d)\n", g_fail);

@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <math.h>
 #include <shellapi.h>
+#include <algorithm>
+#include <utility>
 
 #define TT_PALETTE_MAX 16   /* 科目块按钮池上限 */
 
@@ -45,8 +47,7 @@ enum {
 /* ---------------- 状态 ---------------- */
 static HWND   g_admin = NULL;
 static HFONT  g_font = NULL, g_fontTitle = NULL;
-/* g_sc 是所有尺寸和字体的唯一缩放来源，等于「系统 DPI 缩放 × 用户缩放」。
-   g_dpi 在打开窗口时按 LOGPIXELSX 定一次；g_zoom 由 Ctrl+滚轮改，范围 0.7~2.0。 */
+/* 控件与字体共用 g_sc；系统 DPI × 用户缩放还要受当前显示器工作区限制。 */
 static float  g_sc = 1.0f;
 static float  g_dpi = 1.0f;
 static float  g_zoom = 1.0f;
@@ -57,7 +58,7 @@ static const float ZOOM_MIN = 0.70f, ZOOM_MAX = 2.00f;
 static DWORD g_zoomApplyAt = 0;
 static void ApplyZoomNow(HWND w);
 static int    g_curPage = 0;
-static bool   g_super = false;
+static bool   g_authenticated = false, g_super = false;
 static std::wstring g_loginUser, g_loginName;
 static std::vector<std::wstring> g_mySubjects;
 static std::wstring g_editSubject;
@@ -77,7 +78,7 @@ static HWND hTtGrid = NULL;                 /* ListView 网格（7 天 × 节次
 static HWND hTtErase = NULL;                /* 「擦除」科目块 */
 static HWND hTtSel = NULL;                  /* 「已选科目」提示 */
 static std::vector<HWND> g_palette;         /* 动态生成的科目块按钮 */
-static int    g_ttPeriods = 8;              /* 网格节次列数 */
+static int    g_ttPeriods = 0;
 static std::vector<int> g_ttPeriodOfRow;   /* 第 r 行对应的 period（按 slots 排序，横行=课次） */
 static std::wstring g_ttSel;                /* 当前选中的科目（点格子时填入） */
 static bool   g_ttErase = false;            /* 擦除模式 */
@@ -100,14 +101,43 @@ static HWND hPrefLv = NULL, hPrefApply = NULL, hPrefTip = NULL;
 
 static inline int S(int v) { return (int)(v * g_sc + 0.5f); }
 
+struct LayoutItem {
+    HWND handle;
+    int x, y, width, height;
+    bool title;
+};
+static std::vector<LayoutItem> g_layout;
+static std::map<HWND, std::wstring> g_fieldBase;
+static std::vector<std::wstring> g_prefRows;
+static const int WEIGHT_WIDTHS[] = { 80, 130, 90, 120 };
+
+static void ClearSession()
+{
+    g_authenticated = g_super = false;
+    g_loginUser.clear();
+    g_loginName.clear();
+    g_mySubjects.clear();
+    g_editSubject.clear();
+    g_ttSel.clear();
+    g_ttErase = false;
+    g_ttPeriods = 0;
+    g_ttPeriodOfRow.clear();
+    g_fieldBase.clear();
+    g_prefRows.clear();
+    g_curPage = 0;
+}
+
+static void ReleaseFonts(HFONT normal, HFONT title)
+{
+    HFONT stock = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (title && title != normal && title != stock) DeleteObject(title);
+    if (normal && normal != stock) DeleteObject(normal);
+}
 static std::wstring NowText()
 {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wchar_t b[32];
-    _snwprintf(b, 31, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
-    b[31] = 0;
-    return b;
+    return ClockText(st.wHour, st.wMinute, st.wSecond);
 }
 
 static std::wstring GetText(HWND h)
@@ -129,6 +159,46 @@ static void Status(const std::wstring &s)
     SetText(hStatus, s);
 }
 
+static void Feedback(const std::wstring &message, HWND tip = NULL)
+{
+    Status(message);
+    if (tip) SetText(tip, message);
+}
+
+static bool SaveChanges(const std::wstring &success, HWND tip = NULL)
+{
+    if (!Data_Save()) {
+        Feedback(L"未保存：写入数据文件失败。修改仍在内存中，请检查文件是否可写，再重试保存。", tip);
+        return false;
+    }
+    Feedback(success + L" · " + NowText(), tip);
+    return true;
+}
+
+static bool PutField(HWND edit, const std::wstring &value, bool draft = false)
+{
+    if (!edit) return false;
+    std::wstring lines;
+    const bool multiline = (GetWindowLongW(edit, GWL_STYLE) & ES_MULTILINE) != 0;
+    if (multiline) {
+        lines.reserve(value.size());
+        for (size_t pos = 0; pos < value.size(); ++pos) {
+            if (value[pos] == L'\r' || value[pos] == L'\n') {
+                if (value[pos] == L'\r' && pos + 1 < value.size() && value[pos + 1] == L'\n') ++pos;
+                lines += L"\r\n";
+            } else lines += value[pos];
+        }
+    }
+    if (!SetWindowTextW(edit, multiline ? lines.c_str() : value.c_str())) return false;
+    if (!draft) g_fieldBase[edit] = GetText(edit);
+    return true;
+}
+
+static bool FieldChanged(HWND edit)
+{
+    const auto base = g_fieldBase.find(edit);
+    return base != g_fieldBase.end() && GetText(edit) != base->second;
+}
 /* ---------------- 建控件的小工具 ---------------- */
 static HWND Mk(HWND p, const wchar_t *cls, const wchar_t *txt, DWORD style,
                int x, int y, int w, int h, int id, HFONT f)
@@ -136,7 +206,12 @@ static HWND Mk(HWND p, const wchar_t *cls, const wchar_t *txt, DWORD style,
     HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style,
                              S(x), S(y), S(w), S(h), p, (HMENU)(INT_PTR)id,
                              GetModuleHandleW(NULL), NULL);
-    if (c && f) SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+    if (c) {
+        g_layout.push_back(LayoutItem{c, x, y, w, h, f == g_fontTitle && f != g_font});
+        if (f) SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+        if (lstrcmpW(cls, L"EDIT") == 0 && (style & ES_MULTILINE))
+            SendMessageW(c, EM_SETLIMITTEXT, 0, 0);
+    }
     return c;
 }
 
@@ -156,6 +231,7 @@ static void BuildUI(HWND w)
     cTop.n   = 0;
     for (int i = 0; i < PAGE_COUNT; ++i) cPage[i].n = 0;
     g_palette.clear();
+    g_layout.clear();
 
     /* ============ 登录视图 ============ */
     {
@@ -219,13 +295,12 @@ static void BuildUI(HWND w)
         (void)ListView_SetExtendedListViewStyle(hLv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 
         static const wchar_t *cols[4] = { L"学号", L"姓名", L"权重", L"抽中概率" };
-        static const int      wid [4] = { 80, 130, 90, 120 };
         for (int i = 0; i < 4; ++i) {
             LVCOLUMNW c;
             ZeroMemory(&c, sizeof(c));
             c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
             c.pszText = (LPWSTR)cols[i];
-            c.cx = S(wid[i]);
+            c.cx = S(WEIGHT_WIDTHS[i]);
             c.iSubItem = i;
             (void)ListView_InsertColumn(hLv, i, &c);
         }
@@ -306,8 +381,8 @@ static void BuildUI(HWND w)
                    L"3) 点「擦除此格」再点格子可清空；\r\n"
                    L"4) 每次点格子都会立即保存。\r\n"
                    L"\r\n"
-                   L"网格列 = 节次（与左边节次时间对应）；\r\n"
-                   L"行 = 周一 ~ 周日。不同科目不同颜色区分。",
+                   L"横行对应实际节次，列为周一至周日。\r\n"
+                   L"没有节次时，请先填写并应用左侧时间表。",
                    SS_LEFT, 16, 490, 250, 120, IDC_TIP1, g_font);
         cPage[1].add(hTip1);
     }
@@ -350,7 +425,7 @@ static void BuildUI(HWND w)
         hTip2 = Mk(w, L"STATIC",
                    L"每位老师一个账号，登录后只能改自己名下科目的权重。\r\n"
                    L"科目写多个就用逗号隔开，例如：yuwen 123456 王老师 语文,通用\r\n"
-                   L"给老师写了新科目也会自动加进上面的科目列表；改密码在这里改。",
+                   L"账号、密码不可包含空白字符；给老师分配的新科目会并入科目列表。",
                    SS_LEFT, 160, 534, 724, 70, IDC_TIP2, g_font);
         cPage[2].add(hTip2);
     }
@@ -358,7 +433,7 @@ static void BuildUI(HWND w)
     /* ============ 页 3：花名册 ============ */
     {
         cPage[3].add(Mk(w, L"STATIC",
-                        L"每行一个学生：学号 姓名（也可直接粘贴 Excel 的两列）。没登记姓名的只显示学号。",
+                        L"花名册决定抽签范围：只抽已填写姓名的学号；没有任何姓名时才使用 [students] 名单。",
                         SS_LEFT | SS_CENTERIMAGE, 16, 118, 868, 24, 0, g_font));
         hRoster = Mk(w, L"EDIT", L"",
                      ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
@@ -414,9 +489,6 @@ static void BuildUI(HWND w)
         (void)ListView_SetExtendedListViewStyle(
             hPrefLv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER |
                      LVS_EX_CHECKBOXES);   /* 勾选 = 该科目自动收起 */
-        /* 列在建控件时插一次即可：RebuildUI 会连控件一起销毁重建，
-           新 hPrefLv 自然是空列；ShowPage 只负责删行、填行。
-           （老版 MinGW 头文件没有 ListView_GetColumnCount，绕开它。） */
         {
             LVCOLUMNW col;
             ZeroMemory(&col, sizeof(col));
@@ -449,8 +521,53 @@ static void BuildTimetableGrid();  /* 前置声明 */
 static void RefreshPalette();      /* 前置声明 */
 static void TtGrid_Click(int item, int sub);  /* 前置声明 */
 
+static bool ReadPreferences(std::set<std::wstring> &checked)
+{
+    if (g_prefRows != g_data.subjects || ListView_GetItemCount(hPrefLv) != (int)g_prefRows.size()) return false;
+    for (size_t row = 0; row < g_prefRows.size(); ++row) {
+        UINT state = ListView_GetItemState(hPrefLv, (int)row, LVIS_STATEIMAGEMASK);
+        if (state == INDEXTOSTATEIMAGEMASK(2)) checked.insert(g_prefRows[row]);
+        else if (state != INDEXTOSTATEIMAGEMASK(1)) return false;
+    }
+    return true;
+}
+
+static std::wstring PendingButtons()
+{
+    if (!g_authenticated) return L"";
+    switch (g_curPage) {
+    case 0: if (FieldChanged(hWEdit)) return L"「应用到选中」"; break;
+    case 1: if (FieldChanged(hSlots)) return L"「应用课表（含节次时间）」"; break;
+    case 2: {
+        bool accounts = FieldChanged(hSu) || FieldChanged(hSp) || FieldChanged(hTeach);
+        bool subjects = FieldChanged(hSubj);
+        if (accounts && subjects) return L"「应用账号」和「应用科目」";
+        if (accounts) return L"「应用账号」";
+        if (subjects) return L"「应用科目」";
+        break;
+    }
+    case 3: if (FieldChanged(hRoster)) return L"「应用花名册」"; break;
+    case 5: {
+        std::set<std::wstring> checked;
+        if (!ReadPreferences(checked)) return L"「应用偏好」";
+        for (size_t row = 0; row < g_prefRows.size(); ++row)
+            if ((checked.count(g_prefRows[row]) != 0) != SubjectIsHidden(g_prefRows[row])) return L"「应用偏好」";
+        break;
+    }
+    }
+    return L"";
+}
+
+static bool ConfirmDiscard(HWND owner)
+{
+    const std::wstring buttons = PendingButtons();
+    if (buttons.empty()) return true;
+    const std::wstring message = L"继续将放弃本页未应用的编辑。要保留编辑，请选“否”，再点" + buttons + L"。\r\n继续吗？";
+    return MessageBoxW(owner, message.c_str(), L"放弃草稿？", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
 static void ShowPage(int p)
 {
+    if (!g_authenticated || p < 0 || p >= PAGE_COUNT) return;
     if (!g_super && p != 0) p = 0;
     g_curPage = p;
 
@@ -461,9 +578,6 @@ static void ShowPage(int p)
        要点到列表某一行那块才恢复。 */
     for (int i = 0; i < PAGE_COUNT; ++i) if (i != p) cPage[i].show(false);
     cPage[p].show(true);
-    if (g_admin)
-        RedrawWindow(g_admin, NULL, NULL,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 
     static const wchar_t *kTabName[PAGE_COUNT] =
         { L"加权", L"课表", L"老师账号", L"花名册", L"数据", L"偏好" };
@@ -475,19 +589,18 @@ static void ShowPage(int p)
 
     if (p == 0) RefreshWeightList();
     if (p == 1) {
-        SetText(hSlots, Data_SectionBody(L"slots"));
+        PutField(hSlots, Data_SectionBody(L"slots"));
         BuildTimetableGrid();
     }
     if (p == 2) {
-        SetText(hSu, g_data.superUser);
-        SetText(hSp, g_data.superPass);
-        SetText(hTeach, Data_SectionBody(L"teachers"));
-        if (hSubj) SetText(hSubj, Data_SectionBody(L"subjects"));
+        PutField(hSu, g_data.superUser);
+        PutField(hSp, g_data.superPass);
+        PutField(hTeach, Data_SectionBody(L"teachers"));
+        PutField(hSubj, Data_SectionBody(L"subjects"));
     }
     if (p == 3) {
-        SetText(hRoster, Data_SectionBody(L"roster"));
-        SetText(hTip3, L"花名册只影响显示：抽到 36 号会显示成「36 张三」。\r\n"
-                       L"留空也能用，就是只显示学号。");
+        PutField(hRoster, Data_SectionBody(L"roster"));
+        SetText(hTip3, L"每行填写学号、姓名，可粘贴 Excel 两列或导入 CSV/TSV。\r\n应用会替换整份花名册；确认时可查看新的抽签范围。");
     }
     if (p == 4) {
         std::wstring src = g_dataFromFile ? L"数据文件（实时读写）" : L"exe 内嵌快照（首次展开后转为数据文件）";
@@ -510,6 +623,7 @@ static void ShowPage(int p)
     if (p == 5) {
         /* 偏好页：科目列表 + 勾选状态（勾选=该科目收起为边缘把手） */
         ListView_DeleteAllItems(hPrefLv);
+        g_prefRows = g_data.subjects;
         for (size_t i = 0; i < g_data.subjects.size(); ++i) {
             LVITEMW it;
             ZeroMemory(&it, sizeof(it));
@@ -522,10 +636,17 @@ static void ShowPage(int p)
                 ListView_SetCheckState(hPrefLv, pos, SubjectIsHidden(g_data.subjects[i]) ? TRUE : FALSE);
         }
     }
+    if (g_admin) RedrawWindow(g_admin, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 static void EnterLoginView()
 {
+    ClearSession();
+    SetText(hWho, L"");
+    SetText(hSu, L"");
+    SetText(hSp, L"");
+    SetText(hTeach, L"");
+    SendMessageW(hSubject, CB_RESETCONTENT, 0, 0);
     SetText(hLoginMsg, L"");
     SetText(hUser, L"");
     SetText(hPass, L"");
@@ -539,24 +660,37 @@ static void EnterLoginView()
     SetFocus(hUser);
 }
 
-/* 重新填充「编辑科目」下拉：科目表变了就调它 */
+static const std::vector<std::wstring> &SubjectChoices()
+{
+    return g_super ? g_data.subjects : g_mySubjects;
+}
+
+static std::wstring SelectedSubject()
+{
+    if (!g_authenticated || !hSubject) return L"";
+    const LRESULT index = SendMessageW(hSubject, CB_GETCURSEL, 0, 0);
+    const auto &choices = SubjectChoices();
+    return index >= 0 && (size_t)index < choices.size() ? choices[(size_t)index] : std::wstring();
+}
+
 static void RefreshSubjectCombo()
 {
-    if (!hSubject) return;
     SendMessageW(hSubject, CB_RESETCONTENT, 0, 0);
-    if (g_super) {
-        for (size_t i = 0; i < g_data.subjects.size(); ++i)
-            SendMessageW(hSubject, CB_ADDSTRING, 0, (LPARAM)g_data.subjects[i].c_str());
-    } else {
-        for (size_t i = 0; i < g_mySubjects.size(); ++i)
-            SendMessageW(hSubject, CB_ADDSTRING, 0, (LPARAM)g_mySubjects[i].c_str());
+    const auto &choices = SubjectChoices();
+    LRESULT selected = CB_ERR;
+    for (size_t index = 0; index < choices.size(); ++index) {
+        LRESULT added = SendMessageW(hSubject, CB_ADDSTRING, 0, (LPARAM)choices[index].c_str());
+        if (added < 0) break;
+        if (index == 0 || choices[index] == g_editSubject) selected = added;
     }
-    if (SendMessageW(hSubject, CB_GETCOUNT, 0, 0) > 0)
-        SendMessageW(hSubject, CB_SETCURSEL, 0, 0);
+    SendMessageW(hSubject, CB_SETCURSEL, (WPARAM)selected, 0);
+    g_editSubject = SelectedSubject();
 }
 
 static void EnterAdminView()
 {
+    if (!g_authenticated) return;
+    SetText(hPass, L"");
     cLogin.show(false);
     cTop.show(true);
 
@@ -577,7 +711,6 @@ static void EnterAdminView()
     /* 老师只给「加权」页 */
     for (int i = 1; i < PAGE_COUNT; ++i) ShowWindow(hTab[i], g_super ? SW_SHOW : SW_HIDE);
 
-    g_editSubject.clear();
     ShowPage(0);
     Status(L"登录成功 · " + NowText());
 }
@@ -585,6 +718,8 @@ static void EnterAdminView()
 /* ---------------- 登录 ---------------- */
 static void DoLogin()
 {
+    if (g_authenticated) return;
+    ClearSession();
     std::wstring u = TrimW(GetText(hUser));
     std::wstring p = GetText(hPass);
 
@@ -596,6 +731,7 @@ static void DoLogin()
         g_loginUser = u;
         g_loginName = L"超级管理员";
         g_mySubjects.clear();
+        g_authenticated = true;
         EnterAdminView();
         return;
     }
@@ -604,14 +740,14 @@ static void DoLogin()
         const Teacher &t = g_data.teachers[i];
         if (t.user == u) {
             if (t.pass != p) { SetText(hLoginMsg, L"密码不对"); SetFocus(hPass); return; }
-            g_super = false;
-            g_loginUser = u;
-            g_loginName = t.name;
-            g_mySubjects = t.subjects;
-            if (g_mySubjects.empty()) {
+            if (t.subjects.empty()) {
                 SetText(hLoginMsg, L"这个账号还没分配科目，请联系管理员");
                 return;
             }
+            g_loginUser = u;
+            g_loginName = t.name;
+            g_mySubjects = t.subjects;
+            g_authenticated = true;
             EnterAdminView();
             return;
         }
@@ -633,26 +769,33 @@ static int LvSelSid()
     return (int)it.lParam;
 }
 
+static bool CanEditWeight()
+{
+    return g_authenticated && g_curPage == 0 && !g_editSubject.empty() &&
+           g_editSubject == SelectedSubject() && IsSubjectKnown(g_editSubject);
+}
+
+static void SyncWeightEdit()
+{
+    const int sid = LvSelSid();
+    const bool selected = sid >= 0 && CanEditWeight();
+    PutField(hWEdit, selected ? WeightText(SubjectWeight(g_editSubject, sid)) : std::wstring());
+    EnableWindow(hWEdit, selected);
+    EnableWindow(hWApply, selected);
+    EnableWindow(hWZero, selected);
+}
+
 static void RefreshWeightList()
 {
     if (!hLv) return;
-
-    /* 先把当前科目定下来（下拉框第一项兜底） */
-    if (g_editSubject.empty() && SendMessageW(hSubject, CB_GETCOUNT, 0, 0) > 0) {
-        int c = (int)SendMessageW(hSubject, CB_GETCURSEL, 0, 0);
-        if (c < 0) { SendMessageW(hSubject, CB_SETCURSEL, 0, 0); c = 0; }
-        wchar_t buf[128];
-        buf[0] = 0;
-        SendMessageW(hSubject, CB_GETLBTEXT, c, (LPARAM)buf);
-        g_editSubject = buf;
-    }
-    if (g_editSubject.empty()) g_editSubject = L"通用";
+    int selectedSid = LvSelSid(), restoreRow = -1;
+    g_fieldBase.erase(hWEdit);
     const std::wstring &sub = g_editSubject;
 
     SendMessageW(hLv, WM_SETREDRAW, FALSE, 0);
     (void)ListView_DeleteAllItems(hLv);
 
-    const std::vector<int> pool = Data_DrawPool();   /* 花名册里有名字的才显示 */
+    const std::vector<int> pool = CanEditWeight() ? Data_DrawPool() : std::vector<int>();
     for (size_t i = 0; i < pool.size(); ++i) {
         int sid = pool[i];
 
@@ -663,15 +806,22 @@ static void RefreshWeightList()
         it.lParam = sid;
         std::wstring sidTxt = IntToW(sid);
         it.pszText = (LPWSTR)sidTxt.c_str();
-        (void)ListView_InsertItem(hLv, &it);
-
+        int row = ListView_InsertItem(hLv, &it);
+        if (row < 0) continue;
+        if (sid == selectedSid) restoreRow = row;
         std::wstring nm = StudentName(sid);
-        LvSet(hLv, (int)i, 1, nm.empty() ? L"—" : nm);
-        LvSet(hLv, (int)i, 2, DoubleToW(SubjectWeight(sub, sid), 2));
+        LvSet(hLv, row, 1, nm.empty() ? L"—" : nm);
+        LvSet(hLv, row, 2, WeightText(SubjectWeight(sub, sid)));
 
         double pr = StudentProb(sub, sid);
-        LvSet(hLv, (int)i, 3, DoubleToW(pr * 100.0, 2) + L"%");
+        LvSet(hLv, row, 3, DoubleToW(pr * 100.0, 2) + L"%");
     }
+    if (restoreRow >= 0) {
+        ListView_SetItemState(hLv, restoreRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(hLv, restoreRow, FALSE);
+    }
+    SyncWeightEdit();
+    EnableWindow(hWReset, CanEditWeight());
     SendMessageW(hLv, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(hLv, NULL, TRUE);
 }
@@ -679,12 +829,10 @@ static void RefreshWeightList()
 static void ApplyWeight(double v)
 {
     int sid = LvSelSid();
-    if (sid < 0 || g_editSubject.empty()) {
+    if (sid < 0 || !CanEditWeight()) {
         Status(L"请先在左边选中一个学生，并确认上方科目");
         return;
     }
-    if (v < 0) v = 0;
-    if (v > 100) v = 100;
 
     if (v == 1.0) {
         std::map<std::wstring, std::map<int, double> >::iterator it = g_data.weights.find(g_editSubject);
@@ -695,26 +843,24 @@ static void ApplyWeight(double v)
     g_dataDirty = true;
     RefreshWeightList();
 
-    if (Data_Save()) Status(L"已保存 · " + g_editSubject + L" " + IntToW(sid) + L" 号 权重 " +
-                            DoubleToW(v, 2) + L" · " + NowText());
-    else             Status(L"保存失败，请检查数据文件是否可写");
+    SaveChanges(L"已保存 · " + g_editSubject + L" " + IntToW(sid) + L" 号权重 " + WeightText(v));
 }
 
 /* ---------------- 各页应用 ---------------- */
+static bool UpdateSection(const wchar_t *section, const std::wstring &body, HWND tip)
+{
+    std::wstring error;
+    if (Data_UpdateSection(section, body, &error)) return true;
+    Feedback(L"未应用：" + error, tip);
+    return false;
+}
+
 static void ApplyTimetable()
 {
-    std::wstring slots = GetText(hSlots);
-    if (!Data_UpdateSection(L"slots", slots)) {
-        SetText(hTip1, L"节次时间解析失败，请检查格式（每行：节次 开始 结束，如 1 08:00 08:45）");
-        return;
-    }
-    /* 网格里每次点格子都已直接写入 g_data.timetable 并保存，
-       这里只负责把「节次时间」落盘，并按新的节次重建网格列。 */
-    Data_Save();
+    if (!UpdateSection(L"slots", GetText(hSlots), hTip1)) return;
+    PutField(hSlots, Data_SectionBody(L"slots"));
     BuildTimetableGrid();
-    SetText(hSlots, Data_SectionBody(L"slots"));
-    SetText(hTip1, L"已应用并保存 · 共 " + IntToW((int)g_data.slots.size()) + L" 节 · " + NowText());
-    Status(L"课表已更新 · " + NowText());
+    SaveChanges(L"节次时间已保存 · 共 " + IntToW((int)g_data.slots.size()) + L" 节", hTip1);
 }
 
 /* ---------------- 课表网格 + 科目块 ---------------- */
@@ -734,19 +880,20 @@ static COLORREF ColorForSubject(const std::wstring &s)
 
 static void RefreshPalette()
 {
-    g_ttSel.clear();
-    g_ttErase = false;
-    SetText(hTtSel, L"未选科目");
-    for (int i = 0; i < (int)g_palette.size(); ++i) {
-        HWND b = g_palette[i];
-        if (!b) continue;
-        if (i < (int)g_data.subjects.size()) {
-            SetText(b, g_data.subjects[i]);
-            ShowWindow(b, SW_SHOW);
-        } else {
-            SetText(b, L"");
-            ShowWindow(b, SW_HIDE);
+    if (!g_ttSel.empty() && !IsSubjectKnown(g_ttSel)) g_ttSel.clear();
+    const bool active = g_authenticated && g_super && g_curPage == 1;
+    if (g_data.slots.empty()) SetText(hTtSel, L"请先配置节次");
+    else if (g_ttErase) SetText(hTtSel, L"擦除模式");
+    else SetText(hTtSel, g_ttSel.empty() ? std::wstring(L"未选科目") : L"已选：" + g_ttSel);
+    for (size_t index = 0; index < g_palette.size(); ++index) {
+        HWND button = g_palette[index];
+        if (!button) continue;
+        bool used = index < g_data.subjects.size();
+        if (used) {
+            const std::wstring &subject = g_data.subjects[index];
+            SetText(button, subject == g_ttSel ? L"▸ " + subject : subject);
         }
+        ShowWindow(button, active && used ? SW_SHOW : SW_HIDE);
     }
 }
 
@@ -763,17 +910,12 @@ static void BuildTimetableGrid()
 {
     if (!hTtGrid) return;
 
-    /* 横行 = 课次（按 slots 排序后的 period，0 基：period 0 = 早读）；无 slots 则默认 0..7 */
-    std::vector<TimeSlot> sl = g_data.slots;
-    for (size_t i = 0; i + 1 < sl.size(); ++i)
-        for (size_t j = 0; j + 1 < sl.size() - i; ++j)
-            if (sl[j].period > sl[j+1].period) {
-                TimeSlot t = sl[j]; sl[j] = sl[j+1]; sl[j+1] = t;
-            }
     g_ttPeriodOfRow.clear();
-    if (sl.empty()) { for (int p = 1; p <= 8; ++p) g_ttPeriodOfRow.push_back(p); }
-    else for (size_t i = 0; i < sl.size(); ++i) g_ttPeriodOfRow.push_back(sl[i].period);
+    for (size_t index = 0; index < g_data.slots.size(); ++index)
+        g_ttPeriodOfRow.push_back(g_data.slots[index].period);
+    std::sort(g_ttPeriodOfRow.begin(), g_ttPeriodOfRow.end());
     g_ttPeriods = (int)g_ttPeriodOfRow.size();
+    EnableWindow(hTtGrid, g_ttPeriods != 0);
 
     SendMessageW(hTtGrid, WM_SETREDRAW, FALSE, 0);
     (void)ListView_DeleteAllItems(hTtGrid);
@@ -816,6 +958,7 @@ static void BuildTimetableGrid()
 static void TtGrid_Click(int item, int sub)
 {
     /* item = 横行（课次），sub = 竖列（星期：1=周一..7=周日） */
+    if (!g_authenticated || !g_super || g_curPage != 1) return;
     if (item < 0 || item >= g_ttPeriods || sub < 1 || sub > 7) return;
     int period = g_ttPeriodOfRow[item];   /* 横行 = 课次 */
     int wd = sub;                          /* 竖列 = 星期 */
@@ -833,51 +976,77 @@ static void TtGrid_Click(int item, int sub)
     InvalidateRect(hTtGrid, NULL, TRUE);
 
     std::wstring rowLabel = TtRowLabel(g_ttPeriodOfRow[item]);
-    if (Data_Save())
-        Status(L"课表已更新 · " + (set.empty() ? L"清空该格" : set) + L" · 周" +
-               (std::wstring(L"一二三四五六日").substr(wd - 1, 1)) + L" " + rowLabel);
-    else
-        Status(L"保存失败，请检查数据文件是否可写");
+    SaveChanges(L"课表已保存 · " + (set.empty() ? L"清空该格" : set) + L" · 周" +
+                std::wstring(L"一二三四五六日").substr(wd - 1, 1) + L" " + rowLabel);
 }
 
 static void ApplyTeachers()
 {
-    std::wstring u = TrimW(GetText(hSu));
-    std::wstring p = GetText(hSp);
-    if (!u.empty()) g_data.superUser = u;
-    if (!p.empty()) g_data.superPass = p;
-
-    Data_UpdateSection(L"teachers", GetText(hTeach));
-    Data_Save();
-    /* 老师名下的科目会自动并入科目表 -> 科目块 / 菜单同步 */
-    if (hSubj) SetText(hSubj, Data_SectionBody(L"subjects"));
+    std::wstring error;
+    const bool subjectDraft = FieldChanged(hSubj);
+    if (!Data_UpdateAccounts(GetText(hSu), GetText(hSp), GetText(hTeach), &error)) {
+        Feedback(L"账号未应用：" + error, hTip2);
+        return;
+    }
+    g_loginUser = g_data.superUser;
+    SetText(hWho, L"当前登录：" + g_loginUser + L"（超级管理员，可修改全部数据）");
+    PutField(hSu, g_data.superUser);
+    PutField(hSp, g_data.superPass);
+    PutField(hTeach, Data_SectionBody(L"teachers"));
+    if (!subjectDraft) PutField(hSubj, Data_SectionBody(L"subjects"));
     RefreshSubjectCombo();
     RefreshPalette();
-    SetText(hTip2, L"已应用并保存 · 老师账号 " + IntToW((int)g_data.teachers.size()) +
-                   L" 个 · 科目 " + IntToW((int)g_data.subjects.size()) + L" 个 · " + NowText());
-    Status(L"账号已更新 · " + NowText());
+    SaveChanges(subjectDraft ? L"账号已保存；科目草稿尚未应用" : L"账号已保存", hTip2);
 }
 
 /* 科目列表：写完点「应用科目」，课表科目块和浮窗菜单都会跟着变 */
 static void ApplySubjects()
 {
-    if (!hSubj) return;
-    Data_UpdateSection(L"subjects", GetText(hSubj));
-    Data_Save();
+    if (!UpdateSection(L"subjects", GetText(hSubj), hTip2)) return;
+    PutField(hSubj, Data_SectionBody(L"subjects"));
+    if (!FieldChanged(hTeach)) PutField(hTeach, Data_SectionBody(L"teachers"));
     RefreshSubjectCombo();
     RefreshPalette();
-    if (hTtGrid) BuildTimetableGrid();
-    SetText(hTip2, L"已应用并保存 · 科目 " + IntToW((int)g_data.subjects.size()) +
-                   L" 个 · " + NowText());
-    Status(L"科目列表已更新 · 共 " + IntToW((int)g_data.subjects.size()) + L" 个 · " + NowText());
+    SaveChanges(PendingButtons().empty() ? L"科目列表已保存" : L"科目列表已保存；账号草稿尚未应用", hTip2);
+}
+
+static std::wstring PoolSummary(std::vector<int> &pool)
+{
+    std::sort(pool.begin(), pool.end());
+    std::wstring result = L"共 " + IntToW((int)pool.size()) + L" 人";
+    for (size_t first = 0; first < pool.size();) {
+        size_t last = first;
+        while (last + 1 < pool.size() && (long long)pool[last + 1] - pool[last] == 1) ++last;
+        result += first ? L"、" : L"：";
+        result += IntToW(pool[first]);
+        if (last != first) result += L"–" + IntToW(pool[last]);
+        first = last + 1;
+        if (result.size() > 180 && first < pool.size()) { result += L" 等（仅列出部分学号）"; break; }
+    }
+    return result;
 }
 
 static void ApplyRoster()
 {
-    Data_UpdateSection(L"roster", GetText(hRoster));
-    Data_Save();
-    SetText(hTip3, L"已应用并保存 · 花名册 " + IntToW((int)g_data.roster.size()) + L" 人 · " + NowText());
-    Status(L"花名册已更新 · " + NowText());
+    const std::wstring body = GetText(hRoster);
+    std::vector<int> pool;
+    {
+        AppData previous = g_data;
+        const bool dirty = g_dataDirty;
+        if (!UpdateSection(L"roster", body, hTip3)) return;
+        pool = Data_DrawPool();
+        std::swap(previous, g_data);
+        g_dataDirty = dirty;
+    }
+    const std::wstring prompt = L"填写了姓名时，仅这些学号参与抽签；无人填写姓名时，使用 [students]。\r\n\r\n应用后的抽签名单" +
+                                PoolSummary(pool) + L"。\r\n\r\n替换整份花名册并保存吗？";
+    if (MessageBoxW(g_admin, prompt.c_str(), L"确认抽签范围", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+        Status(L"未应用花名册，草稿已保留");
+        return;
+    }
+    if (!g_authenticated || !g_super || g_curPage != 3 || !UpdateSection(L"roster", body, hTip3)) return;
+    PutField(hRoster, Data_SectionBody(L"roster"));
+    SaveChanges(L"花名册已保存 · 抽签名单共 " + IntToW((int)pool.size()) + L" 人", hTip3);
 }
 
 static void ImportRosterFile()
@@ -888,21 +1057,24 @@ static void ImportRosterFile()
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_admin;
-    ofn.lpstrFilter = L"文本 / CSV 文件\0*.txt;*.csv\0所有文件\0*.*\0\0";
+    ofn.lpstrFilter = L"文本 / CSV / TSV 文件\0*.txt;*.csv;*.tsv\0所有文件\0*.*\0\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.lpstrTitle = L"选择花名册文件";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameW(&ofn)) return;
-
-    std::wstring txt;
-    if (!Data_ReadTextFile(path, txt)) {
-        SetText(hTip3, L"读不了这个文件");
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) {
+        if (CommDlgExtendedError()) Feedback(L"打开花名册文件对话框失败", hTip3);
         return;
     }
-    /* 原样塞进编辑框，等管理员确认后点「应用花名册」 */
-    SetText(hRoster, txt);
-    SetText(hTip3, L"已载入文件内容，确认无误后点「应用花名册」。");
+
+    std::wstring txt;
+    if (!Data_ReadTextFile(path, txt) || txt.find(L'\0') != std::wstring::npos) {
+        Feedback(L"无法读取文本花名册，原草稿未替换", hTip3);
+        return;
+    }
+    if (!ConfirmDiscard(g_admin)) return;
+    if (!PutField(hRoster, txt, true)) { Feedback(L"无法载入花名册文本", hTip3); return; }
+    Feedback(L"已载入草稿，尚未应用。请核对有姓名的学号，再点「应用花名册」确认抽签范围。", hTip3);
 }
 
 static void ExportEmbedded()
@@ -924,22 +1096,29 @@ static void ExportEmbedded()
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.lpstrTitle = L"导出固化版（自带数据的单文件 exe）";
     ofn.lpstrDefExt = L"exe";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
-
-    Data_Save();     /* 先把当前改动落到数据文件，再固化 */
-
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) {
+        if (CommDlgExtendedError()) Feedback(L"打开导出文件对话框失败", hTip4);
+        return;
+    }
+    if (!g_authenticated || !g_super || !SaveChanges(L"数据已保存，正在导出", hTip4)) return;
     std::wstring err;
-    if (Embed_ExportWithData(path, err))
-        SetText(hTip4, L"导出成功：\r\n" + std::wstring(path) +
-                       L"\r\n这个 exe 自带全部数据，拷到 U 盘就能用。");
-    else
-        SetText(hTip4, L"导出失败：" + err);
+    if (Embed_ExportWithData(path, err)) Feedback(L"导出成功：" + std::wstring(path), hTip4);
+    else Feedback(L"导出失败：" + err, hTip4);
 }
 
 /* ---------------- 窗口过程 ---------------- */
 static void OnCommand(HWND w, int id, int code)
 {
+    if (!g_authenticated) {
+        if (code == BN_CLICKED && (id == IDOK || id == IDC_LOGIN)) DoLogin();
+        else if (code == BN_CLICKED && (id == IDCANCEL || id == IDC_CANCEL)) DestroyWindow(w);
+        return;
+    }
+    if (!g_super && id != IDC_TAB0 && id != IDC_SUBJECT && id != IDC_SAVEBTN &&
+        id != IDC_WAPPLY && id != IDC_WZERO && id != IDC_WRESET) return;
+    HWND control = GetDlgItem(w, id);
+    if (!control || !IsWindowVisible(control) || !IsWindowEnabled(control)) return;
     /* 科目块按钮（连续 id 区间）：点一下选中该科目 */
     if (id >= IDC_PALETTE0 && id < IDC_PALETTE0 + TT_PALETTE_MAX) {
         if (code == BN_CLICKED) {
@@ -947,12 +1126,7 @@ static void OnCommand(HWND w, int id, int code)
             if (i < (int)g_data.subjects.size()) {
                 g_ttSel = g_data.subjects[i];
                 g_ttErase = false;
-                for (int k = 0; k < (int)g_palette.size(); ++k) {
-                    if (g_palette[k] && k < (int)g_data.subjects.size())
-                        SetText(g_palette[k], g_data.subjects[k]);
-                }
-                SetText(g_palette[i], L"▸ " + g_ttSel);
-                SetText(hTtSel, L"已选：" + g_ttSel + L"（点格子填入）");
+                RefreshPalette();
                 Status(L"已选科目：" + g_ttSel + L"，点网格格子填入");
             }
         }
@@ -960,71 +1134,51 @@ static void OnCommand(HWND w, int id, int code)
     }
 
     switch (id) {
-    case IDOK:                 /* IsDialogMessage 处理回车时走这个 id */
-        /* 只有登录视图才把回车当「提交登录」；
-           进了管理视图后回车不应该再动登录逻辑（否则会把焦点抢到隐藏的账号框上）。 */
-        if (IsWindowVisible(hUser)) DoLogin();
-        break;
-    case IDCANCEL:             /* Esc */
-        /* 登录视图里 Esc = 取消；管理视图里 Esc 不关窗，
-           避免误按把还没点「应用」的课表/花名册/账号编辑丢掉（关窗请点右上角 ✕）。 */
-        if (IsWindowVisible(hUser)) DestroyWindow(w);
-        break;
-    case IDC_LOGIN:
-        if (code == BN_CLICKED) DoLogin();
-        break;
-    case IDC_CANCEL:
-        if (code == BN_CLICKED) DestroyWindow(w);
-        break;
     case IDC_TAB0: case IDC_TAB1: case IDC_TAB2: case IDC_TAB3: case IDC_TAB4:
     case IDC_TAB5:
-        if (code == BN_CLICKED) ShowPage(id - IDC_TAB0);
+        if (code == BN_CLICKED && id - IDC_TAB0 != g_curPage && ConfirmDiscard(w)) ShowPage(id - IDC_TAB0);
         break;
     case IDC_PREFAPPLY:
         if (code == BN_CLICKED) {
-            /* 读回每个科目的勾选状态，写入 [prefs] 段并落盘 */
-            std::wstring body;
-            for (size_t i = 0; i < g_data.subjects.size(); ++i) {
-                LVITEMW it;
-                ZeroMemory(&it, sizeof(it));
-                it.mask = LVIF_TEXT;
-                it.iItem = (int)i;
-                it.iSubItem = 0;
-                wchar_t buf[128];
-                buf[0] = 0;
-                it.pszText = buf;
-                it.cchTextMax = 128;
-                if (ListView_GetItem(hPrefLv, &it) && ListView_GetCheckState(hPrefLv, (int)i))
-                    body += std::wstring(buf) + L"\n";
+            std::set<std::wstring> checked;
+            if (!ReadPreferences(checked)) {
+                Feedback(L"科目列表已变更或未能完整显示，请重新进入偏好页后再应用。", hPrefTip);
+                break;
             }
-            HiddenSubjectsApply(body);
-            Status(L"使用偏好已保存 · " + NowText());
+            for (size_t row = 0; row < g_prefRows.size(); ++row)
+                SubjectSetHidden(g_prefRows[row], checked.count(g_prefRows[row]) != 0, false);
+            SaveChanges(L"使用偏好已保存");
         }
         break;
     case IDC_SUBJECT:
         if (code == CBN_SELCHANGE) {
-            wchar_t buf[128];
-            int c = (int)SendMessageW(hSubject, CB_GETCURSEL, 0, 0);
-            if (c >= 0) {
-                SendMessageW(hSubject, CB_GETLBTEXT, c, (LPARAM)buf);
-                g_editSubject = buf;
-                RefreshWeightList();
+            const std::wstring selected = SelectedSubject();
+            if (selected != g_editSubject) {
+                if (g_curPage == 0 && !ConfirmDiscard(w)) { RefreshSubjectCombo(); break; }
+                g_editSubject = selected;
+                if (g_curPage == 0) RefreshWeightList();
             }
         }
         break;
     case IDC_WAPPLY:
-        if (code == BN_CLICKED) ApplyWeight(_wtof(GetText(hWEdit).c_str()));
+        if (code == BN_CLICKED) {
+            double value;
+            if (Data_ParseWeight(GetText(hWEdit), value)) ApplyWeight(value);
+            else { Status(L"未应用：请输入 0 到 100 之间的完整有效数值（0 表示不抽）。"); SetFocus(hWEdit); }
+        }
         break;
     case IDC_WZERO:
-        if (code == BN_CLICKED) { SetText(hWEdit, L"0"); ApplyWeight(0); }
+        if (code == BN_CLICKED) ApplyWeight(0);
         break;
     case IDC_WRESET:
         if (code == BN_CLICKED) {
-            if (g_editSubject.empty()) { Status(L"请先选科目"); break; }
-            g_data.weights[g_editSubject].clear();
+            if (!CanEditWeight()) { Status(L"请先选择有权限编辑的科目"); break; }
+            const std::wstring prompt = L"将「" + g_editSubject + L"」的全部权重重置为 1，并替换当前权重输入吗？";
+            if (MessageBoxW(w, prompt.c_str(), L"重置权重", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
+            g_data.weights.erase(g_editSubject);
             g_dataDirty = true;
             RefreshWeightList();
-            if (Data_Save()) Status(L"「" + g_editSubject + L"」已全部重置为 1.0 · " + NowText());
+            SaveChanges(L"「" + g_editSubject + L"」权重已全部重置并保存");
         }
         break;
     case IDC_TTAPPLY:  if (code == BN_CLICKED) ApplyTimetable(); break;
@@ -1033,24 +1187,22 @@ static void OnCommand(HWND w, int id, int code)
     case IDC_RAPPLY:   if (code == BN_CLICKED) ApplyRoster();    break;
     case IDC_RIMPORT:  if (code == BN_CLICKED) ImportRosterFile(); break;
     case IDC_SAVEBTN:
-        if (code == BN_CLICKED) {
-            if (Data_Save()) Status(L"已保存 · " + NowText());
-            else             Status(L"保存失败，数据文件可能不可写");
-        }
-        break;
     case IDC_SAVENOW:
         if (code == BN_CLICKED) {
-            if (Data_Save()) { Status(L"已保存 · " + NowText()); ShowPage(4); }
+            const std::wstring buttons = PendingButtons();
+            if (!buttons.empty()) Status(L"没有执行保存：请先点" + buttons + L"应用本页草稿，再保存。");
+            else if (SaveChanges(L"已保存") && id == IDC_SAVENOW) ShowPage(4);
         }
         break;
     case IDC_RELOAD:
         if (code == BN_CLICKED) {
+            if (g_dataDirty && MessageBoxW(w, L"重新加载将放弃内存中尚未写入文件的修改。继续吗？", L"重新加载", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
             if (Data_Load()) {
                 Data_Normalize();
                 g_dataFromFile = true;
-                ShowPage(g_curPage);
-                Status(L"已从数据文件重新加载 · " + NowText());
-            } else Status(L"重新加载失败");
+                EnterLoginView();
+                SetText(hLoginMsg, L"数据已重新加载，请重新登录");
+            } else Feedback(L"重新加载失败，请检查数据文件。", hTip4);
         }
         break;
     case IDC_EXPORT:   if (code == BN_CLICKED) ExportEmbedded(); break;
@@ -1059,17 +1211,15 @@ static void OnCommand(HWND w, int id, int code)
             std::wstring p = g_dataPath;
             size_t s = p.find_last_of(L"\\/");
             if (s != std::wstring::npos) p = p.substr(0, s);
-            ShellExecuteW(NULL, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)ShellExecuteW(w, L"open", p.c_str(), NULL, NULL, SW_SHOWNORMAL) <= 32)
+                Status(L"无法打开数据文件夹");
         }
         break;
     case IDC_TTERASE:
         if (code == BN_CLICKED) {
             g_ttErase = true;
             g_ttSel.clear();
-            for (int k = 0; k < (int)g_palette.size(); ++k)
-                if (g_palette[k] && k < (int)g_data.subjects.size())
-                    SetText(g_palette[k], g_data.subjects[k]);
-            SetText(hTtSel, L"擦除模式（点格子清空）");
+            RefreshPalette();
             Status(L"擦除模式：点格子即清空该格");
         }
         break;
@@ -1078,8 +1228,10 @@ static void OnCommand(HWND w, int id, int code)
             bool on = (SendMessageW(hAutoRun, BM_GETCHECK, 0, 0) == BST_CHECKED);
             if (Data_AutoStartSet(on))
                 Status(on ? L"已设为开机自动启动" : L"已取消开机自动启动");
-            else
+            else {
+                SendMessageW(hAutoRun, BM_SETCHECK, Data_AutoStartIsOn() ? BST_CHECKED : BST_UNCHECKED, 0);
                 Status(L"设置开机启动失败（可能被安全软件拦截）");
+            }
         }
         break;
     }
@@ -1099,14 +1251,19 @@ static LRESULT CALLBACK AdminProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_NOTIFY: {
         LPNMHDR nh = (LPNMHDR)lp;
-        if (nh && nh->idFrom == IDC_LV) {
-            if (nh->code == NM_CLICK || nh->code == NM_DBLCLK) {
-                int sid = LvSelSid();
-                if (sid >= 0 && !g_editSubject.empty())
-                    SetText(hWEdit, DoubleToW(SubjectWeight(g_editSubject, sid), 2));
+        if (!g_authenticated || !nh) break;
+        if (g_curPage == 0 && nh->hwndFrom == hLv && nh->idFrom == IDC_LV) {
+            if (nh->code == LVN_ITEMCHANGING || nh->code == LVN_ITEMCHANGED) {
+                const NMLISTVIEW *change = (const NMLISTVIEW *)lp;
+                if ((change->uChanged & LVIF_STATE) && ((change->uOldState ^ change->uNewState) & LVIS_SELECTED)) {
+                    if (nh->code == LVN_ITEMCHANGING && FieldChanged(hWEdit)) {
+                        if (!ConfirmDiscard(w)) return TRUE;
+                        g_fieldBase.erase(hWEdit);
+                    } else if (nh->code == LVN_ITEMCHANGED) SyncWeightEdit();
+                }
             }
-        } else if (nh && nh->idFrom == IDC_TTGRID) {
-            if (nh->code == NM_CLICK || nh->code == NM_DBLCLK) {
+        } else if (g_super && g_curPage == 1 && nh->hwndFrom == hTtGrid && nh->idFrom == IDC_TTGRID) {
+            if (nh->code == NM_CLICK) {
                 /* 注意：必须用 SubItemHitTest 才能拿到列号；
                    普通 ListView_HitTest 不会填 hi.iSubItem（恒为 0），
                    会导致点格子永远无效。坐标用通知自带的 ptAction
@@ -1157,14 +1314,29 @@ static LRESULT CALLBACK AdminProc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
 
+    case WM_EXITSIZEMOVE:
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        if (w == g_admin && !IsIconic(w)) g_zoomApplyAt = GetTickCount() + 1;
+        break;
+
     case WM_CLOSE:
+        if (!ConfirmDiscard(w)) return 0;
+        if (g_authenticated && g_dataDirty && MessageBoxW(w, L"仍有修改未写入数据文件。仍要关闭管理窗口吗？", L"尚未保存", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
         DestroyWindow(w);
         return 0;
 
     case WM_DESTROY:
+        ClearSession();
+        g_zoomApplyAt = 0;
+        g_layout.clear();
         g_adminOpen = false;
         g_admin = NULL;
         return 0;
+    case WM_NCDESTROY:
+        ReleaseFonts(g_font, g_fontTitle);
+        g_font = g_fontTitle = NULL;
+        break;
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
@@ -1178,10 +1350,7 @@ static const wchar_t *REG_KEY = L"Software\\Chouxuehao";
 static void MakeAdminFonts()
 {
     int dpiY = (int)(96.0f * g_sc + 0.5f);
-    /* 上一次可能回退到了 DEFAULT_GUI_FONT（系统共享对象），它不能 DeleteObject */
     HFONT stock = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    if (g_font && g_font != stock) DeleteObject(g_font);
-    if (g_fontTitle && g_fontTitle != g_font && g_fontTitle != stock) DeleteObject(g_fontTitle);
     g_font = CreateFontW(-MulDiv(9, dpiY, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
@@ -1203,15 +1372,13 @@ static void LoadZoom()
         g_zoom = g_data.adminZoom / 100.0f;
         return;
     }
-    /* 数据文件里还没写过：把注册表旧值迁移进来，只这一次 */
+    /* 兼容旧版注册表设置；登录前只读。 */
     HKEY k = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         DWORD v = 100, sz = sizeof(v), type = 0;
         if (RegQueryValueExW(k, L"admin_zoom", NULL, &type, (BYTE *)&v, &sz) == ERROR_SUCCESS &&
             type == REG_DWORD && v >= 70 && v <= 200) {
             g_zoom = (float)v / 100.0f;
-            g_data.adminZoom = (int)v;
-            Data_Save();
         }
         RegCloseKey(k);
     }
@@ -1219,87 +1386,82 @@ static void LoadZoom()
 
 static void SaveZoom()
 {
-    int pct = (int)(g_zoom * 100.0f + 0.5f);
-    g_data.adminZoom = pct;
-    Data_Save();
-    HKEY k = NULL;   /* 注册表也写一份：两处都在时以数据文件为准 */
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, NULL, 0, KEY_WRITE,
-                        NULL, &k, NULL) == ERROR_SUCCESS) {
-        DWORD v = (DWORD)pct;
-        RegSetValueExW(k, L"admin_zoom", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
-        RegCloseKey(k);
-    }
+    if (!g_authenticated || !g_super) return;
+    g_data.adminZoom = (int)(g_zoom * 100.0f + 0.5f);
+    g_dataDirty = true;
+    SaveChanges(L"界面缩放已保存（不应用表单草稿）");
 }
 
-static BOOL CALLBACK CollectChildProc(HWND h, LPARAM p)
+static const DWORD ADMIN_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+static const DWORD ADMIN_EXSTYLE = WS_EX_CONTROLPARENT | WS_EX_TOPMOST;
+static const int CLIENT_WIDTH = 900, CLIENT_HEIGHT = 660;
+
+static RECT AdminWorkArea(HWND anchor)
 {
-    ((std::vector<HWND> *)p)->push_back(h);
-    return TRUE;
+    POINT cursor = {0, 0};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = anchor ? MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST)
+                              : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
+    RECT work = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
 }
 
-/* 整套 UI 重建（缩放后所有控件尺寸/字体都要换）。
-   EnumChildWindows 是深度优先、父先子后，逐个 DestroyWindow 正好是安全顺序
-   （先销毁父窗口时子窗口会跟着没，后面再对失效句柄调用只是返回 FALSE）。 */
-static void RebuildUI(HWND w)
+static float FitScale(const RECT &work)
 {
-    /* 先把界面状态记下来，重建后要回到原位 */
-    const bool logged = !g_loginUser.empty();
-    const int  page   = g_curPage;
-    const std::wstring subj = g_editSubject;
+    RECT frame = {};
+    AdjustWindowRectEx(&frame, ADMIN_STYLE, FALSE, ADMIN_EXSTYLE);
+    LONG width = work.right - work.left - (frame.right - frame.left);
+    LONG height = work.bottom - work.top - (frame.bottom - frame.top);
+    float horizontal = (float)(width > 0 ? width : 1) / CLIENT_WIDTH;
+    float vertical = (float)(height > 0 ? height : 1) / CLIENT_HEIGHT;
+    return horizontal < vertical ? horizontal : vertical;
+}
 
-    std::vector<HWND> kids;
-    EnumChildWindows(w, CollectChildProc, (LPARAM)&kids);
-    for (size_t i = 0; i < kids.size(); ++i) DestroyWindow(kids[i]);
+static float AdminScale(const RECT &work)
+{
+    float limit = FitScale(work), requested = g_dpi * g_zoom;
+    return requested < limit ? requested : limit;
+}
 
+static RECT AdminBounds(const RECT &work, const RECT *current)
+{
+    RECT frame = {0, 0, S(CLIENT_WIDTH), S(CLIENT_HEIGHT)};
+    AdjustWindowRectEx(&frame, ADMIN_STYLE, FALSE, ADMIN_EXSTYLE);
+    LONG width = frame.right - frame.left, height = frame.bottom - frame.top;
+    if (width > work.right - work.left) width = work.right - work.left;
+    if (height > work.bottom - work.top) height = work.bottom - work.top;
+    LONG x = current ? current->left : work.left + (work.right - work.left - width) / 2;
+    LONG y = current ? current->top : work.top + (work.bottom - work.top - height) / 2;
+    if (x > work.right - width) x = work.right - width;
+    if (y > work.bottom - height) y = work.bottom - height;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+    RECT bounds = {x, y, x + width, y + height};
+    return bounds;
+}
+
+static void ScaleControls()
+{
+    HFONT oldNormal = g_font, oldTitle = g_fontTitle;
     MakeAdminFonts();
-    BuildUI(w);
-
-    if (logged) {
-        EnterAdminView();               /* 会清空 g_editSubject 并跳到第 0 页 */
-        g_editSubject = subj;
-        if (!subj.empty() && hSubject) {
-            int n = (int)SendMessageW(hSubject, CB_GETCOUNT, 0, 0);
-            for (int i = 0; i < n; ++i) {
-                wchar_t b[128];
-                b[0] = 0;
-                SendMessageW(hSubject, CB_GETLBTEXT, i, (LPARAM)b);
-                if (subj == b) { SendMessageW(hSubject, CB_SETCURSEL, i, 0); break; }
-            }
-        }
-        ShowPage(page);
-        Status(L"界面缩放 " + IntToW((int)(g_zoom * 100.0f + 0.5f)) + L"%");
-    } else {
-        EnterLoginView();
+    for (size_t index = 0; index < g_layout.size(); ++index) {
+        const LayoutItem &item = g_layout[index];
+        SendMessageW(item.handle, WM_SETFONT, (WPARAM)(item.title ? g_fontTitle : g_font), FALSE);
+        SetWindowPos(item.handle, NULL, S(item.x), S(item.y), S(item.width), S(item.height),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
     }
-    RedrawWindow(w, NULL, NULL,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    for (int col = 0; col < 4; ++col) ListView_SetColumnWidth(hLv, col, S(WEIGHT_WIDTHS[col]));
+    if (Header_GetItemCount(ListView_GetHeader(hTtGrid)) > 0) {
+        ListView_SetColumnWidth(hTtGrid, 0, S(64));
+        for (int col = 1; col <= 7; ++col) ListView_SetColumnWidth(hTtGrid, col, S((470 - 64) / 7));
+    }
+    ListView_SetColumnWidth(hPrefLv, 0, S(520));
+    ReleaseFonts(oldNormal, oldTitle);
 }
-
-/* 窗口外框跟着 S(900)xS(660) 走，并保证缩放后右下角不出屏 */
-static void ResizeAdminWindow(HWND w)
-{
-    RECT r;
-    r.left = 0; r.top = 0;
-    r.right = S(900); r.bottom = S(660);
-    DWORD st = (DWORD)GetWindowLongW(w, GWL_STYLE);
-    DWORD ex = (DWORD)GetWindowLongW(w, GWL_EXSTYLE);
-    AdjustWindowRectEx(&r, st, FALSE, ex);
-    int ww = r.right - r.left, wh = r.bottom - r.top;
-
-    RECT cur;
-    GetWindowRect(w, &cur);
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = cur.left, y = cur.top;
-    if (x + ww > sw) x = sw - ww;
-    if (y + wh > sh) y = sh - wh;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    SetWindowPos(w, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-/* 缩放重建用延迟合并：一次重建要销毁并重建 70 多个控件（含两个 ListView 的数据），
-   实测 0.3~0.5s。如果每格滚轮都立刻重建，连续滚三格会卡成幻灯片。
-   所以滚轮只改目标值，150ms 内没有新滚动才统一重建一次。 */
 void Admin_Zoom(int delta)
 {
     if (!g_admin || !IsWindow(g_admin) || delta == 0) return;
@@ -1308,10 +1470,14 @@ void Admin_Zoom(int delta)
     int notches = delta / 120;
     if (notches == 0) notches = (delta > 0 ? 1 : -1);
 
-    float nz = g_zoom + 0.10f * (float)notches;
+    float limit = FitScale(AdminWorkArea(g_admin)) / g_dpi;
+    if (limit > ZOOM_MAX) limit = ZOOM_MAX;
+    if (limit < ZOOM_MIN) limit = ZOOM_MIN;
+    const float base = g_zoom < limit ? g_zoom : limit;
+    float nz = base + 0.10f * (float)notches;
     if (nz < ZOOM_MIN) nz = ZOOM_MIN;
-    if (nz > ZOOM_MAX) nz = ZOOM_MAX;
-    if (fabsf(nz - g_zoom) < 0.001f) return;   /* 已到上下限，不必重建 */
+    if (nz > limit) nz = limit;
+    if (fabsf(nz - base) < 0.001f) return;
 
     g_zoom = nz;
     SaveZoom();                              /* 立刻落盘：马上关窗口也不会丢 */
@@ -1328,17 +1494,20 @@ void Admin_Tick()
     ApplyZoomNow(g_admin);
 }
 
-/* 由主循环帧回调触发：真正应用缩放。
-   V3.1.0 优化：重建 70+ 控件时若每建一个就绘制一次，会出现登录标题被放大、
-   顶部残留「编辑科目」下拉框的中间态（录屏里缩放过程能看到）。
-   做法：整段重建期间用 WM_SETREDRAW 冻结父窗口绘制，全部建好、显隐设好、
-   外框尺寸调好后再一次性放开并整窗重画 —— 用户只会看到缩放前/缩放后两帧。 */
 static void ApplyZoomNow(HWND w)
 {
-    g_sc = g_dpi * g_zoom;
+    RECT current;
+    if (IsIconic(w) || !GetWindowRect(w, &current)) return;
+    const RECT work = AdminWorkArea(w);
+    const float scale = AdminScale(work);
+    const bool relayout = scale != g_sc;
+    g_sc = scale;
+    const RECT bounds = AdminBounds(work, &current);
+    if (!relayout && EqualRect(&current, &bounds)) return;
     SendMessageW(w, WM_SETREDRAW, FALSE, 0);
-    RebuildUI(w);
-    ResizeAdminWindow(w);
+    SetWindowPos(w, NULL, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    if (relayout) ScaleControls();
     SendMessageW(w, WM_SETREDRAW, TRUE, 0);
     RedrawWindow(w, NULL, NULL,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
@@ -1355,6 +1524,9 @@ void Admin_Open(HWND owner)
         return;
     }
 
+    ClearSession();
+    g_zoomApplyAt = 0;
+    const RECT work = AdminWorkArea(owner);
     /* 公共控件（ListView 所在库） */
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -1363,12 +1535,12 @@ void Admin_Open(HWND owner)
 
     /* 字体与缩放：g_sc = 系统 DPI × 用户缩放（Ctrl+滚轮，记在注册表里） */
     {
-        HDC dc = GetDC(NULL);
-        g_dpi = GetDeviceCaps(dc, LOGPIXELSX) / 96.0f;
-        ReleaseDC(NULL, dc);
+        HDC dc = GetDC(owner);
+        g_dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) / 96.0f : 1.0f;
+        if (dc) ReleaseDC(owner, dc);
         if (g_dpi <= 0.0f) g_dpi = 1.0f;
         LoadZoom();
-        g_sc = g_dpi * g_zoom;
+        g_sc = AdminScale(work);
         MakeAdminFonts();
     }
 
@@ -1385,23 +1557,15 @@ void Admin_Open(HWND owner)
     wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    DWORD exStyle = WS_EX_CONTROLPARENT | WS_EX_TOPMOST;
-    RECT r;
-    r.left = 0; r.top = 0;
-    r.right = S(900); r.bottom = S(660);
-    AdjustWindowRectEx(&r, style, FALSE, exStyle);
-    int w = r.right - r.left, h = r.bottom - r.top;
-
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = (sw - w) / 2, y = (sh - h) / 2;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-
-    g_admin = CreateWindowExW(exStyle, CLS_ADMIN, L"抽学号浮窗 · 管理",
-                              style, x, y, w, h, owner, NULL,
-                              GetModuleHandleW(NULL), NULL);
-    if (!g_admin) return;
+    const RECT bounds = AdminBounds(work, NULL);
+    g_admin = CreateWindowExW(ADMIN_EXSTYLE, CLS_ADMIN, L"抽学号浮窗 · 管理", ADMIN_STYLE,
+                              bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                              owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_admin) {
+        ReleaseFonts(g_font, g_fontTitle);
+        g_font = g_fontTitle = NULL;
+        return;
+    }
 
     g_adminOpen = true;
     ShowWindow(g_admin, SW_SHOW);

@@ -2,22 +2,18 @@
 """
 test_embed.py —— 固化版端到端测试（不参与正式构建）
 
-模拟「导出固化版」的产物，然后在一个干净目录里运行它，验证：
-  1. exe 尾部数据块能被识别（magic CXHDATA1）
-  2. 首次运行会把内嵌数据展开成 chouxuehao-data.txt
-  3. 展开出来的内容就是内嵌的那份（不是预置示例数据）
-  4. 再次运行不会重复叠加数据块（幂等）
+在临时目录编译控制台探针，从合成数据实际导出固化版，再复制到空目录启动。
+验证尾块、首次展开、外部数据优先级，以及再次启动不会修改固化版自身。
 """
 import pathlib
 import shutil
 import struct
 import subprocess
 import sys
-import time
+import os
+import tempfile
 
 SRC = pathlib.Path(__file__).resolve().parent
-EXE = SRC / "_build_chouxuehao_float.exe"
-WORK = SRC.parent / "_embedtest"
 MAGIC = b"CXHDATA1"
 
 # 一份"一眼就能认出来"的数据：5 个学号 + 一个自定义科目 + 花名册
@@ -37,96 +33,91 @@ BODY = (
     "t1 123456 测试老师 固化科\r\n"
     "\r\n"
     "[slots]\r\n"
-    "1 08:00 08:45\r\n"
+    "0 07:30 08:00\r\n1 08:00 08:45\r\n"
     "\r\n"
     "[timetable]\r\n"
-    "1 固化科\r\n"
+    "1 - 固化科\r\n"
     "\r\n"
     "[weights]\r\n"
     "固化科 3 5\r\n"
     "\r\n"
     "[roster]\r\n"
-    "3 王小明\r\n"
+    "3\t样本 三\r\n"
     "\r\n"
     "[state]\r\n"
-    "locked 固化科\r\n"
     "last 固化科\r\n"
 ).encode("utf-8")
 
-fails = 0
+PROBE = r'''
+#include "data.h"
+#include <stdio.h>
+#include <string.h>
 
-
-def check(cond, msg):
-    global fails
-    print(("  [ ok ] " if cond else "  [FAIL] ") + msg)
-    if not cond:
-        fails += 1
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    if (strcmp(argv[1], "export") == 0) {
+        if (!Data_Bootstrap(ExeDir())) return 3;
+        std::wstring error;
+        if (Embed_ExportWithData(JoinPath(ExeDir(), L"snapshot.exe"), error)) return 0;
+        fprintf(stderr, "%s\n", WToUtf8(error).c_str());
+        return 4;
+    }
+    bool first = strcmp(argv[1], "expand") == 0;
+    if (!first && strcmp(argv[1], "reload") != 0) return 2;
+    if (!Data_Bootstrap()) return 5;
+    return g_data.students == std::vector<int>{1, 2, 3, 4, 5} && IsSubjectKnown(L"固化科") &&
+           SubjectWeight(L"固化科", 3) == 5.0 && StudentName(3) == (first ? L"样本 三" : L"磁盘 三") ? 0 : 6;
+}
+'''
 
 
 def main():
-    if not EXE.exists():
-        print("找不到 %s，先跑 build.py" % EXE)
-        return 2
-
-    print("=== 固化版端到端测试 ===")
-    shutil.rmtree(WORK, ignore_errors=True)
-    WORK.mkdir(parents=True)
-
-    exe = WORK / "cn.exe"
-    base = EXE.read_bytes()
-    exe.write_bytes(base + BODY + struct.pack("<I", len(BODY)) + MAGIC)
-    print("  固化 exe 大小 = %d 字节 (原始 %d + 数据 %d + 12)"
-          % (exe.stat().st_size, len(base), len(BODY)) + "\n")
-
-    print("[1] 首次运行：展开数据文件")
-    proc = subprocess.Popen([str(exe)], cwd=str(WORK))
-    cfg = WORK / "chouxuehao-data.txt"
-    for _ in range(40):
-        time.sleep(0.25)
-        if cfg.exists():
-            break
-    time.sleep(1.0)
-    check(cfg.exists(), "自动生成了 chouxuehao-data.txt")
-
-    text = ""
-    if cfg.exists():
-        raw = cfg.read_bytes()
-        check(raw[:3] == b"\xef\xbb\xbf", "数据文件带 UTF-8 BOM")
-        text = raw.decode("utf-8-sig")
-
-    print("\n[2] 展开内容 == 内嵌数据（不是预置示例）")
-    check("[students]" in text, "有 [students] 节")
-    check("1 2 3 4 5\r\n" in text or "1 2 3 4 5\n" in text, "学号就是内嵌的 1..5")
-    check("固化科" in text, "科目含「固化科」")
-    check("王小明" in text, "花名册含「王小明」")
-    check("固化科 3 5.00" in text, "权重含 3 号 = 5.00")
-    check("locked 固化科" in text, "锁定科目被记住")
-    check("语文" not in text, "预置示例的「语文」没有被混进来")
-
-    print("\n[3] 关掉进程")
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
-    check(True, "进程已结束")
-
-    print("\n[4] 幂等：再次运行不叠加数据块")
-    size_before = exe.stat().st_size
-    proc2 = subprocess.Popen([str(exe)], cwd=str(WORK))
-    time.sleep(3.0)
-    proc2.terminate()
-    try:
-        proc2.wait(timeout=5)
-    except Exception:
-        proc2.kill()
-    check(exe.stat().st_size == size_before, "exe 自身大小没变（数据块没叠加）")
-    check(cfg.exists(), "数据文件还在")
-
-    print("\n" + "=" * 29)
-    print("失败 %d 项" % fails)
-    print("=" * 29)
-    return 0 if fails == 0 else 1
+    if os.name != "nt":
+        print("SKIP: 固化版探针需要原生 Windows")
+        return 0
+    requested = os.environ.get("CXX")
+    compiler = shutil.which(requested) if requested else (
+        shutil.which("g++") or shutil.which("x86_64-w64-mingw32-g++") or shutil.which("i686-w64-mingw32-g++"))
+    if not compiler:
+        print("SKIP: 未找到 MinGW C++ 编译器，不运行预制 exe")
+        return 0
+    with tempfile.TemporaryDirectory(prefix="rollcall-embed-") as temp:
+        root = pathlib.Path(temp).resolve()
+        source, clean = root / "source", root / "clean"
+        source.mkdir()
+        clean.mkdir()
+        driver = root / "probe.cpp"
+        driver.write_text(PROBE, encoding="utf-8")
+        built = root / "probe.exe"
+        subprocess.run([compiler, "-std=c++11", "-static", "-DUNICODE", "-D_UNICODE",
+                        "-finput-charset=UTF-8", "-I", str(SRC), str(driver), str(SRC / "data.cpp"),
+                        "-o", str(built), "-lshell32", "-ladvapi32", "-luser32"],
+                       cwd=root, check=True, timeout=180)
+        exporter = source / "probe.exe"
+        shutil.copyfile(built, exporter)
+        filename = "chouxuehao-data.txt"
+        (source / filename).write_bytes(BODY)
+        subprocess.run([str(exporter), "export"], cwd=source, check=True, timeout=30)
+        exe = clean / "classroom.exe"
+        shutil.copyfile(source / "snapshot.exe", exe)
+        image = exe.read_bytes()
+        if len(image) < 12 or not image.endswith(MAGIC):
+            raise AssertionError("固化版缺少尾标")
+        length, = struct.unpack_from("<I", image, len(image) - 12)
+        if not 0 < length <= len(image) - 12 or "固化科".encode() not in image[-12-length:-12]:
+            raise AssertionError("固化数据长度或内容异常")
+        subprocess.run([str(exe), "expand"], cwd=clean, check=True, timeout=30)
+        config = clean / filename
+        expanded = config.read_bytes()
+        if not expanded.startswith(b"\xef\xbb\xbf") or "样本 三" not in expanded.decode("utf-8-sig"):
+            raise AssertionError("未将内嵌样本展开为 UTF-8 数据文件")
+        config.write_bytes(BODY.replace("样本 三".encode(), "磁盘 三".encode()))
+        subprocess.run([str(exe), "reload"], cwd=clean, check=True, timeout=30)
+        if exe.read_bytes() != image:
+            raise AssertionError("再次启动修改了固化版自身")
+    print("EMBED_ROUNDTRIP_PASS")
+    return 0
 
 
 if __name__ == "__main__":
