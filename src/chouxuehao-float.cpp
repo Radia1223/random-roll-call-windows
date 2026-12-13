@@ -1378,6 +1378,7 @@ static bool RefreshCollapse()
     if (want) {
         /* 收起：把手吸附到就近屏幕边缘；结果面板一并撤掉 */
         SnapHandleToEdge();
+        g_collapsed = true;
         g_drawing  = false;
         g_result   = -1;
         g_target   = 0;
