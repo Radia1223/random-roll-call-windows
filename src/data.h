@@ -46,10 +46,11 @@ struct AppData {
     /* 花名册：学号 -> 姓名（可空） */
     std::map<int, std::wstring> roster;
 
-    std::wstring lockedSubject;     /* 非空 = 手动锁定科目，忽略课表 */
-    std::wstring lastSubject;       /* 上次匹配到的科目，用于无课时兜底 */
+    std::wstring lockedSubject;     /* 兼容旧文件，查询当前科目时忽略 */
+    std::wstring lastSubject;       /* 上次从课表匹配到的非空科目 */
 
-    int  specialDay = 0;            /* 特殊模式：0=跟随实际日期；1..7=沿用该天课表 */
+    int  specialDay = 0;            /* 0=跟随实际日期；1..7=当天借用的星期 */
+    int  specialDate = 0;           /* 调课生效的本地日期 YYYYMMDD；0=未指定 */
 
     /* 下面两项存进数据文件（跟 exe 走）而不只放注册表：学校机房普遍有还原软件，
        重启后注册表被打回原形，数据文件跟着 U 盘就不会丢 */
@@ -69,7 +70,7 @@ extern bool         g_dataDirty;    /* 有未保存的改动 */
 extern bool         g_adminOpen;    /* 管理窗口是否打开（打开时浮窗暂停抢置顶） */
 
 /* ---------------- 初始化 / 存取 ---------------- */
-void Data_Bootstrap();              /* 定位数据文件 + 加载（文件 > 内嵌 > 预设） */
+bool Data_Bootstrap(const std::wstring &directory = std::wstring()); /* 指定目录时只在该目录读写；失败时不得启动 */
 bool Data_Load();                   /* 从 g_dataPath 读 */
 bool Data_Save();                   /* 写 g_dataPath（先备份一份 .bak） */
 void Data_SeedDefaults(AppData &d); /* 填预置示例数据 */
@@ -77,8 +78,11 @@ void Data_Normalize();              /* 补齐：科目去重、课表补空、�
 
 /* 按节读写：管理界面直接复用同一套解析器，避免两处格式打架 */
 std::wstring Data_SectionBody(const std::wstring &section);              /* 取某节正文 */
-bool         Data_UpdateSection(const std::wstring &section,
-                                const std::wstring &body);               /* 用新正文替换该节并重新解析 */
+bool         Data_UpdateSection(const std::wstring &section, const std::wstring &body,
+                                std::wstring *error = NULL);
+bool         Data_UpdateAccounts(const std::wstring &user, const std::wstring &pass,
+                                 const std::wstring &teachers, std::wstring *error = NULL);
+bool         Data_ParseWeight(const std::wstring &text, double &weight);
 
 /* ---------------- 查询 / 抽签 ---------------- */
 /* 抽签池：花名册里登记了姓名的学号（杜绝没名字的学号出现/占权重/被抽到）；
@@ -89,15 +93,20 @@ std::vector<int> Data_DrawPool();
 double       SubjectWeight(const std::wstring &subject, int sid);
 double       StudentProb(const std::wstring &subject, int sid);   /* 0..1 */
 double       SubjectTotalWeight(const std::wstring &subject);
-int          DrawStudent(const std::wstring &subject,
-                         const std::set<int> *excl = NULL);        /* 加权抽签，excl=本课已抽 */
-void         Data_BumpWrong(const std::wstring &subject, int sid); /* 答错加权（有封顶） */
+/* 函数登记抽中者，正权重候选抽完后重开一轮。未传集合时按科目管理当天的记录。 */
+int          DrawStudent(const std::wstring &subject, std::set<int> *drawn = NULL);
+void         Data_ResetDraws();
+void         Data_RefreshDrawDate(int localDateKey);
+void         Data_BumpWrong(const std::wstring &subject, int sid); /* 答错加权，并放回本科目当前轮 */
 std::wstring StudentName(int sid);                  /* 没登记返回空串 */
 std::wstring StudentLabel(int sid);                 /* "36 张三" 或 "36" */
 
 /* ---------------- 课表 ---------------- */
+
+int          Data_LocalDateKey(const SYSTEMTIME &localTime);
+void         Data_SetSpecialDay(int weekday);
 std::wstring SubjectByClock(int *periodOut);        /* 按本机时间匹配 */
-std::wstring CurrentSubject(int *periodOut);        /* 考虑手动锁定 */
+std::wstring CurrentSubject(int *periodOut);        /* 无科目时返回“通用”，仍传出匹配的节次 */
 std::wstring SlotTimeText(int period);              /* "08:00-08:45" */
 std::wstring PeriodLabel(int period);                /* 0=早读，其余 第N节 */
 bool         IsSundayAfternoon();                   /* 特殊模式自动触发：周日下午 */
@@ -117,6 +126,8 @@ std::wstring TrimW(const std::wstring &s);
 std::vector<std::wstring> SplitW(const std::wstring &s, const wchar_t *seps);
 std::wstring IntToW(int v);
 std::wstring DoubleToW(double v, int decimals);
+std::wstring ClockText(int hour, int minute, int second = -1);
+std::wstring WeightText(double value);  /* 与权重输入、持久化一致的可往返显示 */
 std::wstring ExeDir();
 std::wstring JoinPath(const std::wstring &dir, const std::wstring &name);
 bool         FileExists(const std::wstring &p);

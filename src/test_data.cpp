@@ -2,12 +2,11 @@
    test_data.cpp —— 数据层自测（控制台，不参与正式构建）
    编译: g++ -std=c++11 -O2 test_data.cpp data.cpp -o test_data.exe
    ===================================================================== */
-#include "data.h"
+#include "test_scratch.h"
 
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
-#include <time.h>
 
 static int g_fail = 0;
 static int g_pass = 0;
@@ -27,13 +26,13 @@ static bool w_eq(const std::wstring &a, const char *asciiExpect)
 int main()
 {
     SetConsoleOutputCP(CP_UTF8);
-    srand((unsigned)time(NULL));
 
     printf("=== 抽学号浮窗 数据层自测 ===\n\n");
 
     /* ---------------- 1. 预置数据 ---------------- */
     printf("[1] 预置数据\n");
-    Data_SeedDefaults(g_data);
+    TestScratch scratch;
+    if (!scratch.bootstrap()) return 2;
     CHECK(g_data.students.empty(), "no built-in default roster (students empty)");
     /* 抽签逻辑测试需要名单：显式填 1~52（模拟用户导入），再统一 Normalize 一次 */
     for (int i = 1; i <= 52; ++i) g_data.students.push_back(i);
@@ -77,8 +76,10 @@ int main()
        所以不会误伤其它科目 —— 见下面的 [4b]。 */
     CHECK(Data_UpdateSection(L"weights", L"数学 36 8"),
           "Data_UpdateSection(weights) 2nd ok");
-    CHECK(Data_SectionBody(L"weights") == L"数学 36 8.00",
-          "整节替换后 [weights] 只剩这一行");
+    const std::vector<std::wstring> fields = SplitW(Data_SectionBody(L"weights"), L" \t\r\n");
+    double parsed = 0;
+    CHECK(fields.size() == 3 && fields[0] == L"数学" && fields[1] == L"36" &&
+          Data_ParseWeight(fields[2], parsed) && parsed == 8.0, "整节替换后只剩数学/36 = 8");
     CHECK(fabs(SubjectWeight(L"语文", 36) - 1.0) < 1e-9,
           "语文 被整节替换清掉（符合『整节替换』语义）");
     CHECK(fabs(SubjectWeight(L"数学", 36) - 8.0) < 1e-9, "数学/36 == 8");
@@ -86,7 +87,6 @@ int main()
 
     /* [4b] 管理界面真实保存路径：改内存里的单科权重，再整体落盘 */
     printf("\n[4b] 单科改权重（管理界面真实路径）\n");
-    g_dataPath = L"_test-weights.txt";
     g_data.weights[L"语文"][36] = 3.0;
     g_data.weights[L"数学"][7]  = 0.5;
     CHECK(Data_Save(), "Data_Save ok");
@@ -99,52 +99,26 @@ int main()
     printf("\n[5] 加权抽签\n");
     CHECK(Data_UpdateSection(L"weights", L"物理 36 0"), "set 物理/36 = 0");
     {
-        bool hit = false;
-        for (int i = 0; i < 60000 && !hit; ++i)
-            if (DrawStudent(L"物理") == 36) hit = true;
-        CHECK(!hit, "weight 0 -> never drawn (60000 draws)");
+        std::set<int> eligible(g_data.students.begin(), g_data.students.end());
+        eligible.erase(36);
+        for (int round = 0; round < 2; ++round) {
+            std::set<int> seen;
+            for (size_t pick = 0; pick < eligible.size(); ++pick) seen.insert(DrawStudent(L"物理"));
+            CHECK(seen == eligible, "物理每轮恰好覆盖所有正权重学号");
+        }
         CHECK(fabs(SubjectTotalWeight(L"物理") - 51.0) < 1e-9, "物理 total == 51");
     }
-
-    /* 公平袋语义：权重决定「本轮里谁先被抽到」（不再改变每轮 1 次的频率）。
-       #36 权重 4、#1 权重 1 -> 36 的平均轮内位置应显著靠前。 */
     CHECK(Data_UpdateSection(L"weights", L"化学 36 4"), "set 化学/36 = 4");
-    {
-        const int CYCLES = 1500;
-        long long pos36 = 0, pos1 = 0;
-        int okCycles = 0;
-        for (int c = 0; c < CYCLES; ++c) {
-            std::set<int> seen;               /* 模拟一整轮：52 次抽完全班 */
-            bool got36 = false, got1 = false;
-            for (int k = 1; k <= 52; ++k) {
-                int s = DrawStudent(L"化学", &seen);
-                if (s <= 0) break;
-                seen.insert(s);
-                if (s == 36) { pos36 += k; got36 = true; }
-                if (s == 1)  { pos1  += k; got1  = true; }
-            }
-            if (got36 && got1 && (int)seen.size() == 52) ++okCycles;
-        }
-        double a36 = okCycles ? (double)pos36 / okCycles : 0.0;
-        double a1  = okCycles ? (double)pos1  / okCycles : 0.0;
-        printf("       平均轮内位置  36(权重4)=%.1f  1(权重1)=%.1f  (完整轮 %d)\n",
-               a36, a1, okCycles);
-        CHECK(okCycles == CYCLES, "each cycle draws all 52 without repeat");
-        CHECK(a36 < a1 - 3.0, "weight 4 student picked earlier than weight 1");
-    }
-
-    /* 全部权重为 0 -> 不卡死 */
-    CHECK(Data_UpdateSection(L"subjects", L"全零\r\n通用"), "add 全零 subject");
+    CHECK(fabs(StudentProb(L"化学", 36) - 4 * StudentProb(L"化学", 1)) < 1e-12,
+          "化学/36 的初始抽取概率为化学/1 的四倍");
     {
         std::wstring body;
         for (int i = 1; i <= 52; ++i) {
-            body += L"全零 " + IntToW(i) + L" 0";
+            body += L"化学 " + IntToW(i) + L" 0";
             if (i < 52) body += L"\r\n";
         }
-        CHECK(Data_UpdateSection(L"weights", body), "set all 全零 = 0");
-        /* 注意：上面这次更新会清掉之前的其他科目权重 */
-        int v = DrawStudent(L"全零");
-        CHECK(v >= 1 && v <= 52, "all-zero falls back to uniform, no hang");
+        CHECK(Data_UpdateSection(L"weights", body), "化学全员权重设为零");
+        CHECK(DrawStudent(L"化学") <= 0, "全零时没有候选人");
     }
 
     /* ---------------- 6. 花名册 ---------------- */
@@ -156,21 +130,17 @@ int main()
     CHECK(w_eq(StudentLabel(99), "99"), "label(99) == '99'");
 
     /* 逗号分隔（直接粘 CSV / Excel）也要能认；表头行自动忽略 */
-    CHECK(Data_UpdateSection(L"roster", L"36,张三\r\n7,李四\r\n学号,姓名"),
+    CHECK(Data_UpdateSection(L"roster", L"学号,姓名\r\n36,张三\r\n7,李四"),
           "set roster as CSV");
     CHECK(StudentName(36) == L"张三", "CSV roster: 36 -> 张三");
     CHECK(StudentName(7) == L"李四", "CSV roster: 7 -> 李四");
     CHECK(g_data.roster.size() == 2, "CSV header line ignored");
 
-    /* ---------------- 7. 科目锁定 ---------------- */
-    printf("\n[7] 科目锁定\n");
-    CHECK(Data_UpdateSection(L"state", L"locked 数学\r\nlast 通用"), "lock 数学");
-    CHECK(CurrentSubject(NULL) == L"数学", "CurrentSubject == 数学 when locked");
-    CHECK(Data_UpdateSection(L"state", L"locked -\r\nlast 通用"), "unlock");
-    {
-        std::wstring cs = CurrentSubject(NULL);
-        CHECK(!cs.empty(), "CurrentSubject non-empty when unlocked");
-    }
+    printf("\n[7] 空课表格\n");
+    g_data.slots.assign(1, TimeSlot{3, 0, 24 * 60});
+    g_data.timetable.clear();
+    int period = -1;
+    CHECK(CurrentSubject(&period) == L"通用" && period == 3, "空格使用通用科目，但保留节次");
 
     /* ---------------- 7b. 节次不连续时的课表对齐 ---------------- */
     printf("\n[7b] 节次不连续时的课表对齐\n");
@@ -183,7 +153,6 @@ int main()
 
     /* ---------------- 8. 落盘往返 ---------------- */
     printf("\n[8] 文件往返\n");
-    g_dataPath = L"_test-data.txt";
     g_data.weights[L"语文"][36] = 3.0;
     g_data.weights[L"数学"][7]  = 0.5;
     CHECK(Data_Save(), "Data_Save ok");
@@ -205,22 +174,18 @@ int main()
     {
         const char *g = "[super]\r\nadmin admin888\r\n\r\n[subjects]\r\n"
                         "\xce\xef\xc0\xed\r\n\xbb\xaf\xd1\xa7\r\n\xcd\xa8\xd3\xc3\r\n";
-        FILE *fp = fopen("_test-gbk.txt", "wb");
-        fwrite(g, 1, strlen(g), fp);
-        fclose(fp);
-        g_dataPath = L"_test-gbk.txt";
+        g_dataPath = scratch.file(L"legacy-gbk.txt");
+        if (!TestWriteBytes(g_dataPath, g)) return 2;
         CHECK(Data_Load(), "Data_Load(GBK) ok");
-        CHECK(g_data.subjects.size() == 3, "GBK: 3 subjects");
-        CHECK(g_data.subjects[0] == L"物理", "GBK decoded 物理");
-        CHECK(g_data.subjects[1] == L"化学", "GBK decoded 化学");
-        CHECK(g_data.subjects[2] == L"通用", "GBK decoded 通用");
+        CHECK(g_data.subjects == std::vector<std::wstring>{L"物理", L"化学", L"通用"},
+              "GBK 科目及顺序均正确");
     }
 
     /* ---------------- 9. 固化导出 ---------------- */
     printf("\n[9] 固化导出\n");
     {
         std::wstring err;
-        bool ok = Embed_ExportWithData(L"_test-embedded.exe", err);
+        bool ok = Embed_ExportWithData(scratch.file(L"embedded.exe"), err);
         if (!ok) printf("       导出失败: errlen=%d\n", (int)err.size());
         CHECK(ok, "Embed_ExportWithData ok");
     }

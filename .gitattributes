@@ -1,0 +1,4 @@
+# Never render a textual patch for classroom runtime data or old backups.
+chouxuehao-data.txt -diff
+*.bak -diff
+_test-*.txt -diff

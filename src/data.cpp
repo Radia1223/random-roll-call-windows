@@ -7,9 +7,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <utility>
-#include <ctime>
+#include <algorithm>
+#include <climits>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <random>
+#include <sstream>
+#include <utility>
+#include <wincrypt.h>
 
 /* =====================================================================
    1) 学号表 —— 仅作存档
@@ -35,11 +41,17 @@ bool         g_adminOpen    = false;
 
 static const char kMagic[8] = { 'C','X','H','D','A','T','A','1' };
 
-/* 高质量随机源：每次抽取用高分辨率熵重新播种，避免 time(0) 的秒级精度
-   导致「同一秒抽签 -> 同种子 -> 同结果 -> 看起来按固定顺序」的问题。 */
-static std::mt19937 g_rng;
-/* 每次调用自增的 nonce：即便同一毫秒连抽，也能保证种子各不相同 */
-static uint64_t g_drawNonce = 0;
+static std::mt19937 MakeDrawRng()
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    std::seed_seq seed{now.dwLowDateTime, now.dwHighDateTime, GetTickCount(), GetCurrentProcessId()};
+    return std::mt19937(seed);
+}
+
+static std::mt19937 g_rng = MakeDrawRng();
+static std::map<std::wstring, std::set<int> > g_drawnBySubject;
+static int g_drawDateKey = 0;
 
 /* 前置声明：这两个在后面才定义，但 Data_UpdateSection 要用到 */
 static bool        ParseUtf8(const std::string &body);
@@ -93,22 +105,35 @@ std::vector<std::wstring> SplitW(const std::wstring &s, const wchar_t *seps)
     return out;
 }
 
-std::wstring IntToW(int v)
+std::wstring IntToW(int value)
 {
-    wchar_t buf[32];
-    _snwprintf(buf, 31, L"%d", v);
-    buf[31] = 0;
-    return buf;
+    // Avoid CRT-specific wide varargs; unsigned arithmetic also handles INT_MIN.
+    unsigned magnitude = value < 0 ? 0u - static_cast<unsigned>(value) : static_cast<unsigned>(value);
+    wchar_t digits[3 * sizeof(int) + 2];
+    wchar_t *end = digits + sizeof(digits) / sizeof(*digits), *p = end;
+    do { *--p = static_cast<wchar_t>(L'0' + magnitude % 10); magnitude /= 10; } while (magnitude);
+    if (value < 0) *--p = L'-';
+    return std::wstring(p, end);
 }
 
-std::wstring DoubleToW(double v, int decimals)
+std::wstring DoubleToW(double value, int decimals)
 {
-    wchar_t buf[64];
-    if (decimals <= 0) _snwprintf(buf, 63, L"%.0f", v);
-    else if (decimals == 1) _snwprintf(buf, 63, L"%.1f", v);
-    else _snwprintf(buf, 63, L"%.2f", v);
-    buf[63] = 0;
-    return buf;
+    std::wostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::fixed << std::setprecision(decimals <= 0 ? 0 : decimals == 1 ? 1 : 2) << value;
+    return text.str();
+}
+
+static std::wstring TwoDigits(int value)
+{
+    return (value >= 0 && value < 10 ? L"0" : L"") + IntToW(value);
+}
+
+std::wstring ClockText(int hour, int minute, int second)
+{
+    std::wstring text = TwoDigits(hour) + L":" + TwoDigits(minute);
+    if (second >= 0) text += L":" + TwoDigits(second);
+    return text;
 }
 
 std::wstring ExeDir()
@@ -136,24 +161,36 @@ bool FileExists(const std::wstring &p)
     return (a != INVALID_FILE_ATTRIBUTES) && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static int ParseHHMM(const std::wstring &t, bool *ok)
+static bool ParseNonnegativeInt(const std::wstring &text, int &result)
 {
-    int h = 0, m = 0;
-    if (swscanf(t.c_str(), L"%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60) {
-        if (ok) *ok = true;
-        return h * 60 + m;
+    if (text.empty()) return false;
+    int value = 0;
+    for (wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        const int digit = ch - L'0';
+        if (value > (INT_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
     }
-    if (ok) *ok = false;
-    return 0;
+    result = value;
+    return true;
+}
+
+static int ParseHHMM(const std::wstring &text, bool *ok, bool legacy = false)
+{
+    const size_t colon = text.find(L':');
+    int hour = 0, minute = 0;
+    const bool valid = (colon == 1 || colon == 2) &&
+        (text.size() == colon + 3 || (legacy && text.size() == colon + 2)) &&
+        ParseNonnegativeInt(text.substr(0, colon), hour) && hour < 24 &&
+        ParseNonnegativeInt(text.substr(colon + 1), minute) && minute < 60;
+    if (ok) *ok = valid;
+    return valid ? hour * 60 + minute : 0;
 }
 
 static std::wstring FmtHHMM(int min)
 {
     if (min < 0) min = 0;
-    wchar_t b[16];
-    _snwprintf(b, 15, L"%02d:%02d", min / 60, min % 60);
-    b[15] = 0;
-    return b;
+    return ClockText(min / 60, min % 60);
 }
 
 /* =====================================================================
@@ -215,82 +252,66 @@ double StudentProb(const std::wstring &subject, int sid)
     return SubjectWeight(subject, sid) / total;
 }
 
-/* ---------------- 公平袋（按科目各一袋） ----------------
-   袋里装着「该科目本轮还没被抽到的学号」。每次抽取：
-     1) 袋空 -> 重装：只装「该科目权重 > 0」的人（权重 0 = 不抽他，不进袋）；
-     2) 在袋内按当前科目权重（本课已抽记 0）加权选出一人；
-     3) 选中者从袋里拿走 —— 该科目全班轮空一圈之前绝无重复，
-        「老抽到同几个人」从机制上不再可能。
-   权重语义：决定「本轮里谁先被抽到」（答错加权 = 更快轮到他），
-   不再改变每人每轮恰好 1 次的频率。各科目袋子互不影响。 */
-static std::map<std::wstring, std::vector<int> > g_bags;
-
-int DrawStudent(const std::wstring &subject, const std::set<int> *excl)
+void Data_ResetDraws()
 {
-    std::vector<int> pool = Data_DrawPool();
-    size_t n = pool.size();
-    if (n == 0) return 0;
-
-    /* 高质量随机：每次抽取都用高分辨率熵重新播种，保证相互独立 */
-    {
-        uint32_t s = (uint32_t)time(0)
-                   ^ (uint32_t)GetTickCount()
-                   ^ (uint32_t)((uint64_t)clock() * 2654435761u)
-                   ^ (uint32_t)(++g_drawNonce * 40503u)
-                   ^ (uint32_t)(n * 2246822519u);
-        g_rng.seed(s);
-        g_rng.discard(64);            /* 预热，跳出 MT 初始弱状态 */
-    }
-
-    std::vector<int> &bag = g_bags[subject];
-
-    /* 重装一次后再试；两轮都无可选才走兜底 */
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt == 1 || bag.empty()) {
-            bag.clear();
-            for (size_t i = 0; i < n; ++i)
-                if (SubjectWeight(subject, pool[i]) > 0.0)
-                    bag.push_back(pool[i]);
-        }
-
-        double total = 0;
-        std::vector<double> cum(bag.size(), 0.0);
-        for (size_t i = 0; i < bag.size(); ++i) {
-            double w = SubjectWeight(subject, bag[i]);
-            if (excl && excl->count(bag[i])) w = 0.0;   /* 本课已抽过 -> 排除 */
-            total += w;
-            cum[i] = total;
-        }
-        if (total > 0.0) {
-            double r = (double)g_rng() / ((double)g_rng.max() + 1.0) * total;
-            for (size_t i = 0; i < bag.size(); ++i) {
-                if (r < cum[i]) {
-                    int sid = bag[i];
-                    bag.erase(bag.begin() + (long)i);   /* 拿走，本轮绝不再中 */
-                    return sid;
-                }
-            }
-            int sid = bag.back();             /* 浮点边界兜底：取最后一个候选 */
-            bag.pop_back();
-            return sid;
-        }
-        /* 袋内无可选（全是排除/权重 0）-> 强制重装一次再试 */
-    }
-
-    /* 兜底：当前科目全员权重 0 或全员被排除 —— 沿用旧语义：
-       忽略权重与排除均匀随机，保证永远出结果、不卡死 */
-    return pool[(size_t)(g_rng() % (int)n)];
+    g_drawnBySubject.clear();
 }
 
-/* 因「该生回答错误」而加权：每次 +1.0，封顶 8.0（避免过高） */
+void Data_RefreshDrawDate(int localDateKey)
+{
+    if (g_drawDateKey == localDateKey) return;
+    Data_ResetDraws();
+    g_drawDateKey = localDateKey;
+}
+
+int DrawStudent(const std::wstring &subject, std::set<int> *drawn)
+{
+    if (drawn == NULL) {
+        SYSTEMTIME localTime;
+        GetLocalTime(&localTime);
+        Data_RefreshDrawDate(Data_LocalDateKey(localTime));
+        drawn = &g_drawnBySubject[subject];
+    }
+
+    const std::vector<int> pool = Data_DrawPool();
+    std::vector<int> candidates;
+    std::vector<double> weights;
+    candidates.reserve(pool.size());
+    weights.reserve(pool.size());
+    const auto collect = [&](bool newRound) {
+        for (int sid : pool) {
+            if (sid <= 0 || (!newRound && drawn->count(sid))) continue;
+            const double weight = SubjectWeight(subject, sid);
+            if (weight > 0.0) {
+                candidates.push_back(sid);
+                weights.push_back(weight);
+            }
+        }
+    };
+
+    collect(false);
+    if (candidates.empty()) {
+        if (drawn->empty()) return 0;
+        collect(true);
+        if (candidates.empty()) return 0;
+        drawn->clear();
+    }
+
+    std::discrete_distribution<size_t> pick(weights.begin(), weights.end());
+    const int selected = candidates[pick(g_rng)];
+    drawn->insert(selected);
+    return selected;
+}
+
 void Data_BumpWrong(const std::wstring &subject, int sid)
 {
     if (sid <= 0) return;
-    double w = SubjectWeight(subject, sid);   /* 基准 1.0 */
-    w += 1.0;
-    if (w > 8.0) w = 8.0;
-    g_data.weights[subject][sid] = w;
-    Data_Save();
+    const double weight = SubjectWeight(subject, sid);
+    if (weight < 8.0)
+        g_data.weights[subject][sid] = weight < 7.0 ? weight + 1.0 : 8.0;
+    const auto history = g_drawnBySubject.find(subject);
+    if (history != g_drawnBySubject.end()) history->second.erase(sid);
+    g_dataDirty = true;
 }
 
 std::wstring StudentName(int sid)
@@ -326,15 +347,38 @@ std::wstring PeriodLabel(int period)
     return L"第" + IntToW(period) + L"节";
 }
 
+int Data_LocalDateKey(const SYSTEMTIME &localTime)
+{
+    return localTime.wYear * 10000 + localTime.wMonth * 100 + localTime.wDay;
+}
+
+void Data_SetSpecialDay(int weekday)
+{
+    int dateKey = 0;
+    if (weekday >= 1 && weekday <= 7) {
+        SYSTEMTIME localTime;
+        GetLocalTime(&localTime);
+        dateKey = Data_LocalDateKey(localTime);
+    } else {
+        weekday = 0;
+    }
+    g_data.specialDay = weekday;
+    g_data.specialDate = dateKey;
+    g_dataDirty = true;
+}
+
 std::wstring SubjectByClock(int *periodOut)
 {
-    if (periodOut) *periodOut = -1;            /* -1 = 当前无对应节次 */
+    if (periodOut) *periodOut = -1;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    int realWd = (int)st.wDayOfWeek;
-    if (realWd == 0) realWd = 7;                       /* 周日 -> 7 */
-    /* 特殊模式：沿用手动选定的那一天课表（应对调休 / 单双周轮换） */
-    int wd = (g_data.specialDay > 0) ? g_data.specialDay : realWd;
+    const int today = Data_LocalDateKey(st);
+    Data_RefreshDrawDate(today);
+    int wd = st.wDayOfWeek == 0 ? 7 : st.wDayOfWeek;
+    if (g_data.specialDay >= 1 && g_data.specialDay <= 7 && g_data.specialDate == today)
+        wd = g_data.specialDay;
+    else if (g_data.specialDay != 0 || g_data.specialDate != 0)
+        Data_SetSpecialDay(0);
     int nowMin = st.wHour * 60 + st.wMinute;
 
     std::map<int, std::map<int, std::wstring> >::iterator dt = g_data.timetable.find(wd);
@@ -361,20 +405,10 @@ bool IsSundayAfternoon()
 
 std::wstring CurrentSubject(int *periodOut)
 {
-    if (periodOut) *periodOut = -1;            /* -1 = 当前无对应节次 */
-    if (!g_data.lockedSubject.empty()) {
-        /* 手动锁定时也给个节次信息（仅用于显示） */
-        SubjectByClock(periodOut);
-        return g_data.lockedSubject;
-    }
-    int p = 0;
-    std::wstring s = SubjectByClock(&p);
-    if (!s.empty()) {
-        g_data.lastSubject = s;
-        if (periodOut) *periodOut = p;
-        return s;
-    }
-    return L"通用";                            /* 无课时走「通用」权重集 */
+    std::wstring subject = SubjectByClock(periodOut);
+    if (subject.empty()) return L"通用";
+    g_data.lastSubject = subject;
+    return subject;
 }
 
 /* =====================================================================
@@ -519,13 +553,54 @@ void Data_Normalize()
 /* =====================================================================
    6) 文本格式：序列化 / 解析
    ===================================================================== */
+bool Data_ParseWeight(const std::wstring &text, double &weight)
+{
+    const std::wstring token = TrimW(text);
+    std::wistringstream input(token);
+    input.imbue(std::locale::classic());
+    double value = 0.0;
+    if (!(input >> std::noskipws >> value) || !input.eof() || !(value >= 0.0 && value <= 100.0))
+        return false;
+    if (value == 0.0 && token.find_first_of(L"123456789") < token.find_first_of(L"eE"))
+        return false;
+    weight = value == 0.0 ? 0.0 : value;
+    return true;
+}
+
+std::wstring WeightText(double value)
+{
+    std::wostringstream output;
+    output.imbue(std::locale::classic());
+    output << std::fixed << std::setprecision(2) << value;
+    const std::wstring rounded = output.str();
+    double decoded = 0.0;
+    if (Data_ParseWeight(rounded, decoded) && decoded == value) return rounded;
+    output.str(L"");
+    output.clear();
+    output.unsetf(std::ios_base::floatfield);
+    output << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+    return output.str();
+}
+
+static std::wstring RosterField(const std::wstring &name)
+{
+    if (!name.empty() && name.find_first_of(L" ,\t\"") == std::wstring::npos) return name;
+    std::wstring field(1, L'"');
+    for (wchar_t ch : name) {
+        if (ch == L'"') field += L'"';
+        field += ch;
+    }
+    field += L'"';
+    return field;
+}
+
 static std::wstring SerializeText()
 {
     std::wstring out;
     out += L"# 抽学号浮窗 数据文件\n";
     out += L"# 可以直接用记事本修改，改完在程序里点「重新加载」。\n";
-    out += L"# 字段之间用空格或 Tab 分隔；行首 # 是注释；写 \"-\" 表示留空。\n";
-    out += L"# 注意：科目名/老师姓名里不要带空格。\n\n";
+    out += L"# 花名册使用两列 CSV，其余字段用空格或 Tab 分隔；行首 # 是注释。\n";
+    out += L"# 账号、密码、科目名和老师姓名不要带空白；可选的老师姓名和科目可写 -。\n\n";
 
     out += L"[super]\n";
     out += g_data.superUser + L" " + g_data.superPass + L"\n\n";
@@ -589,23 +664,23 @@ static std::wstring SerializeText()
     for (std::map<std::wstring, std::map<int, double> >::iterator it = g_data.weights.begin();
          it != g_data.weights.end(); ++it) {
         for (std::map<int, double>::iterator jt = it->second.begin(); jt != it->second.end(); ++jt) {
-            out += it->first + L" " + IntToW(jt->first) + L" " + DoubleToW(jt->second, 2) + L"\n";
+            out += it->first + L" " + IntToW(jt->first) + L" " + WeightText(jt->second) + L"\n";
         }
     }
     out += L"\n";
 
     out += L"[roster]\n";
-    out += L"# 学号 姓名（没登记的只显示学号）\n";
+    out += L"# 学号,姓名（每人一行，也可粘贴两列制表符分隔的数据）\n";
     for (std::map<int, std::wstring>::iterator it = g_data.roster.begin();
          it != g_data.roster.end(); ++it) {
-        out += IntToW(it->first) + L" " + it->second + L"\n";
+        out += IntToW(it->first) + L"," + RosterField(it->second) + L"\n";
     }
     out += L"\n";
 
     out += L"[state]\n";
-    out += L"locked " + (g_data.lockedSubject.empty() ? std::wstring(L"-") : g_data.lockedSubject) + L"\n";
-    out += L"last "   + (g_data.lastSubject.empty()     ? std::wstring(L"-") : g_data.lastSubject)     + L"\n";
+    out += L"last " + (g_data.lastSubject.empty() ? std::wstring(L"-") : g_data.lastSubject) + L"\n";
     out += L"special " + IntToW(g_data.specialDay) + L"\n";
+    out += L"special_date " + IntToW(g_data.specialDate) + L"\n";
     out += L"hide_ms " + IntToW(g_data.hideMs) + L"\n";      /* -1 = 未设置 */
     out += L"admin_zoom " + IntToW(g_data.adminZoom) + L"\n";/* 0 = 未设置 */
     out += L"\n";
@@ -626,16 +701,18 @@ static std::string SerializeUtf8()
     return WToUtf8(SerializeText());
 }
 
-static std::vector<std::wstring> TextLines(const std::wstring &t)
+static std::vector<std::wstring> TextLines(const std::wstring &text)
 {
-    std::vector<std::wstring> L;
-    std::wstring cur;
-    for (size_t i = 0; i < t.size(); ++i) {
-        if (t[i] == L'\n') { L.push_back(cur); cur.clear(); }
-        else if (t[i] != L'\r') cur += t[i];
+    std::vector<std::wstring> lines;
+    size_t begin = !text.empty() && text[0] == 0xfeff ? 1 : 0;
+    for (;;) {
+        const size_t end = text.find_first_of(L"\r\n", begin);
+        lines.push_back(text.substr(begin, end == std::wstring::npos ? end : end - begin));
+        if (end == std::wstring::npos) break;
+        begin = end + 1;
+        if (text[end] == L'\r' && begin < text.size() && text[begin] == L'\n') ++begin;
     }
-    L.push_back(cur);
-    return L;
+    return lines;
 }
 
 std::wstring Data_SectionBody(const std::wstring &section)
@@ -655,170 +732,347 @@ std::wstring Data_SectionBody(const std::wstring &section)
     return out;
 }
 
-bool Data_UpdateSection(const std::wstring &section, const std::wstring &body)
-{
-    std::vector<std::wstring> L = TextLines(SerializeText());
-    std::wstring want = L"[" + section + L"]";
-    std::vector<std::wstring> BL = TextLines(body);
+static const wchar_t *const kSectionReadOrder[] = {
+    L"super", L"students", L"subjects", L"teachers", L"slots", L"timetable",
+    L"weights", L"roster", L"state", L"prefs"
+};
 
-    std::wstring res;
-    bool in = false, done = false;
-    for (size_t i = 0; i < L.size(); ++i) {
-        std::wstring line = TrimW(L[i]);
-        bool isHeader = (!line.empty() && line[0] == L'[');
-        if (isHeader) {
-            if (in && !done) {
-                for (size_t k = 0; k < BL.size(); ++k)
-                    if (!TrimW(BL[k]).empty()) res += BL[k] + L"\r\n";
-                done = true;
-            }
-            in = (line == want);
-            res += L[i] + L"\r\n";
+static bool KnownSection(const std::wstring &section)
+{
+    for (const wchar_t *name : kSectionReadOrder) if (section == name) return true;
+    return false;
+}
+
+static bool SectionError(std::wstring *error, const std::wstring &section, size_t line, const wchar_t *reason)
+{
+    if (error) *error = L"[" + section + L"] 第" + IntToW(static_cast<int>(line)) + L"行：" + reason;
+    return false;
+}
+
+static bool ValidConfigLine(const std::wstring &line)
+{
+    for (size_t pos = 0; pos < line.size(); ++pos) {
+        const unsigned code = line[pos];
+        if ((code < 0x20 && code != L'\t') || (code >= 0x7f && code <= 0x9f) ||
+            code == 0x2028 || code == 0x2029 || code == 0xfeff || (code >= 0xdc00 && code <= 0xdfff))
+            return false;
+        if (code >= 0xd800 && code <= 0xdbff) {
+            if (++pos == line.size() || line[pos] < 0xdc00 || line[pos] > 0xdfff) return false;
+        }
+    }
+    return true;
+}
+
+static bool ConfigWord(const std::wstring &word)
+{
+    if (word.empty() || !ValidConfigLine(word)) return false;
+    for (wchar_t ch : word) {
+        if (ch <= 0x20 || ch == 0xa0 || ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200a) ||
+            ch == 0x202f || ch == 0x205f || ch == 0x3000) return false;
+    }
+    return true;
+}
+
+static bool LeadingWord(const std::wstring &word)
+{
+    return ConfigWord(word) && word[0] != L'#' && word[0] != L'[';
+}
+
+static bool SubjectWord(const std::wstring &word)
+{
+    return LeadingWord(word) && word != L"-";
+}
+
+static bool ReadQuotedField(const std::wstring &line, size_t &pos, std::wstring &field)
+{
+    ++pos;
+    field.clear();
+    while (pos < line.size()) {
+        const wchar_t ch = line[pos++];
+        if (ch == L'"') {
+            if (pos == line.size() || line[pos] != L'"') return true;
+            ++pos;
+        }
+        field += ch;
+    }
+    return false;
+}
+
+static bool RosterColumns(const std::wstring &line, std::wstring &id, std::wstring &name)
+{
+    size_t pos = line.find_first_not_of(L' ');
+    if (pos == std::wstring::npos) return false;
+    if (line[pos] == L'"') {
+        if (!ReadQuotedField(line, pos, id)) return false;
+    } else {
+        const size_t end = line.find_first_of(L" ,\t", pos);
+        if (end == std::wstring::npos) return false;
+        id.assign(line, pos, end - pos);
+        pos = end;
+    }
+    const size_t afterId = pos;
+    while (pos < line.size() && line[pos] == L' ') ++pos;
+    if (pos == line.size() || (line[pos] != L',' && line[pos] != L'\t')) {
+        if (pos == afterId) return false;
+        name = TrimW(line.substr(pos));
+        return name.find(L'\t') == std::wstring::npos;
+    }
+    const wchar_t separator = line[pos++];
+    const size_t quote = line.find_first_not_of(L' ', pos);
+    if (quote != std::wstring::npos && line[quote] == L'"') {
+        pos = quote;
+        return ReadQuotedField(line, pos, name) && line.find_first_not_of(L' ', pos) == std::wstring::npos;
+    }
+    name = line.substr(pos);
+    return name.find(separator) == std::wstring::npos && name.find(L'"') == std::wstring::npos;
+}
+
+static bool ReadTeacherRow(const std::vector<std::wstring> &fields, bool legacy, Teacher &teacher)
+{
+    if (fields.size() < (legacy ? 2u : 4u) || fields.size() > 4 ||
+        !LeadingWord(fields[0]) || !ConfigWord(fields[1])) return false;
+    teacher.user = fields[0];
+    teacher.pass = fields[1];
+    if (fields.size() >= 3 && fields[2] != L"-") {
+        if (!ConfigWord(fields[2])) return false;
+        teacher.name = fields[2];
+    }
+    if (fields.size() == 4 && fields[3] != L"-") {
+        const std::wstring &list = fields[3];
+        if (list.front() == L',' || list.back() == L',' || list.find(L",,") != std::wstring::npos) return false;
+        teacher.subjects = SplitW(list, L",");
+        std::set<std::wstring> assigned;
+        for (const std::wstring &subject : teacher.subjects) {
+            if (!SubjectWord(subject) || (!legacy && !assigned.insert(subject).second)) return false;
+        }
+    }
+    return true;
+}
+
+static bool ValidDateKey(int value)
+{
+    const int year = value / 10000, month = value / 100 % 100, day = value % 100;
+    if (year < 1000 || year > 9999 || month < 1 || month > 12) return false;
+    static const int monthDays[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return day >= 1 && day <= monthDays[month - 1] + (month == 2 && leap ? 1 : 0);
+}
+
+static bool ReadStateValue(AppData &part, const std::wstring &key, const std::wstring &token)
+{
+    if (key == L"locked") return true;
+    if (key == L"last") {
+        if (token != L"-" && !SubjectWord(token)) return false;
+        part.lastSubject = token == L"-" ? L"" : token;
+        return true;
+    }
+    if (key == L"hide_ms" && token == L"-1") { part.hideMs = -1; return true; }
+    int value = 0;
+    if (!ParseNonnegativeInt(token, value)) return false;
+    if (key == L"special" && value <= 7) part.specialDay = value;
+    else if (key == L"special_date" && (token == L"0" || (token.size() == 8 && ValidDateKey(value)))) part.specialDate = value;
+    else if (key == L"hide_ms" && value <= 604800000) part.hideMs = value;
+    else if (key == L"admin_zoom" && (value == 0 || (value >= 70 && value <= 200))) part.adminZoom = value;
+    else return false;
+    return true;
+}
+
+static void ReplaceSlots(AppData &target, std::vector<TimeSlot> &slots, const std::set<int> &newPeriods)
+{
+    std::set<int> retained;
+    for (const TimeSlot &old : target.slots) if (newPeriods.count(old.period)) retained.insert(old.period);
+    std::sort(slots.begin(), slots.end(), [](const TimeSlot &left, const TimeSlot &right) {
+        return left.period < right.period;
+    });
+    target.slots.swap(slots);
+    for (auto day = target.timetable.begin(); day != target.timetable.end();) {
+        auto &cells = day->second;
+        for (auto cell = cells.begin(); cell != cells.end();) {
+            if (!retained.count(cell->first)) cell = cells.erase(cell);
+            else ++cell;
+        }
+        if (cells.empty()) day = target.timetable.erase(day);
+        else ++day;
+    }
+}
+
+static bool ReadSection(AppData &target, const std::wstring &section, const std::vector<std::wstring> &lines,
+                        size_t first, size_t end, bool legacy, std::wstring *error)
+{
+    AppData part;
+    std::set<int> numbers;
+    std::set<std::wstring> names;
+    bool hasSuper = false;
+    for (size_t index = first; index < end; ++index) {
+        const auto bad = [&](const wchar_t *why) { return SectionError(error, section, index + 1, why); };
+        const std::wstring &raw = lines[index];
+        if (!ValidConfigLine(raw)) return bad(L"含有无效字符");
+        const std::wstring line = TrimW(raw);
+        if (line.empty() || line[0] == L'#') continue;
+        if (line[0] == L'[') return bad(L"正文中不能包含段标题");
+        if (section == L"roster") {
+            std::wstring id, name;
+            if (!RosterColumns(raw, id, name)) return bad(L"需要学号、姓名两列，请检查分隔符和引号");
+            id = TrimW(id);
+            if (id == L"学号" && TrimW(name) == L"姓名") continue;
+            int sid = 0;
+            if (!ParseNonnegativeInt(id, sid) || sid == 0) return bad(L"学号必须是正整数");
+            if (!part.roster.emplace(sid, std::move(name)).second) return bad(L"花名册学号重复");
             continue;
         }
-        if (in) continue;                     /* 丢掉原节内容 */
-        res += L[i] + L"\r\n";
+        const std::vector<std::wstring> fields = SplitW(line, L" \t");
+        if (section == L"super") {
+            if (hasSuper || fields.size() != 2 || !LeadingWord(fields[0]) || !ConfigWord(fields[1]))
+                return bad(L"需要一行管理员账号和密码，字段内不能含空白");
+            for (const Teacher &teacher : target.teachers)
+                if (teacher.user == fields[0]) return bad(L"管理员账号与老师账号重复");
+            part.superUser = fields[0];
+            part.superPass = fields[1];
+            hasSuper = true;
+        } else if (section == L"students") {
+            for (const std::wstring &field : fields) {
+                int sid = 0;
+                if (!ParseNonnegativeInt(field, sid) || sid == 0) return bad(L"学号必须是正整数");
+                if (numbers.insert(sid).second) part.students.push_back(sid);
+                else if (!legacy) return bad(L"学号重复");
+            }
+        } else if (section == L"subjects" || section == L"prefs") {
+            if (fields.size() != 1 || !SubjectWord(fields[0])) return bad(L"每行需要一个有效科目名");
+            if (!names.insert(fields[0]).second) {
+                if (legacy) continue;
+                return bad(L"科目重复");
+            }
+            if (section == L"subjects") part.subjects.push_back(fields[0]);
+            else part.hiddenSubjects.insert(fields[0]);
+        } else if (section == L"teachers") {
+            Teacher teacher;
+            if (!ReadTeacherRow(fields, legacy, teacher)) return bad(L"格式：账号 密码 姓名 科目；可空项写 -，多个科目用逗号分隔");
+            if (teacher.user == target.superUser || !names.insert(teacher.user).second) return bad(L"账号重复（包括管理员账号）");
+            part.teachers.push_back(std::move(teacher));
+        } else if (section == L"slots") {
+            TimeSlot slot;
+            if (fields.size() != 3 || !ParseNonnegativeInt(fields[0], slot.period)) return bad(L"格式：非负节次 开始时间 结束时间");
+            bool startOk = false, endOk = false;
+            slot.startMin = ParseHHMM(fields[1], &startOk, legacy);
+            slot.endMin = ParseHHMM(fields[2], &endOk, legacy);
+            if (!startOk || !endOk || slot.startMin >= slot.endMin) return bad(L"时间格式为 H:MM 或 HH:MM，结束必须晚于开始");
+            if (!numbers.insert(slot.period).second) return bad(L"节次编号重复");
+            for (const TimeSlot &other : part.slots)
+                if (slot.startMin < other.endMin && other.startMin < slot.endMin) return bad(L"与其他节次的时间重叠");
+            part.slots.push_back(slot);
+        } else if (section == L"timetable") {
+            int weekday = 0;
+            if (!ParseNonnegativeInt(fields[0], weekday) || weekday < 1 || weekday > 7) return bad(L"星期必须在 1 到 7 之间");
+            if (!numbers.insert(weekday).second) return bad(L"星期重复");
+            const size_t cells = fields.size() - 1;
+            if (cells > target.slots.size() || (!legacy && cells != target.slots.size())) return bad(L"课程列数须与节次数一致，无课写 -");
+            for (size_t column = 0; column < cells; ++column) {
+                const std::wstring &subject = fields[column + 1];
+                if (subject == L"-") continue;
+                if (!SubjectWord(subject)) return bad(L"无效的课表科目");
+                part.timetable[weekday][target.slots[column].period] = subject;
+            }
+        } else if (section == L"weights") {
+            int sid = 0;
+            double weight = 0.0;
+            if (fields.size() != 3 || !SubjectWord(fields[0]) || !ParseNonnegativeInt(fields[1], sid) ||
+                sid == 0 || !Data_ParseWeight(fields[2], weight)) return bad(L"格式：科目 正整数学号 权重（0 到 100 的有限数值）");
+            if (!part.weights[fields[0]].emplace(sid, weight).second) return bad(L"同一科目、学号的权重重复");
+        } else if (section == L"state") {
+            if (fields.size() != 2) return bad(L"每行需要一个设置名和一个值");
+            const std::wstring key = fields[0] == L"special_day" ? L"special" : fields[0];
+            if (!names.insert(key).second) return bad(L"设置重复");
+            if (!ReadStateValue(part, key, fields[1])) return bad(L"无效的设置名或设置值");
+        }
     }
-    if (in && !done) {
-        for (size_t k = 0; k < BL.size(); ++k)
-            if (!TrimW(BL[k]).empty()) res += BL[k] + L"\r\n";
+    if (section == L"super") {
+        if (!hasSuper) return SectionError(error, section, first + 1, L"管理员账号和密码不能为空");
+        target.superUser.swap(part.superUser);
+        target.superPass.swap(part.superPass);
+    } else if (section == L"students") target.students.swap(part.students);
+    else if (section == L"subjects") target.subjects.swap(part.subjects);
+    else if (section == L"teachers") target.teachers.swap(part.teachers);
+    else if (section == L"slots") ReplaceSlots(target, part.slots, numbers);
+    else if (section == L"timetable") target.timetable.swap(part.timetable);
+    else if (section == L"weights") target.weights.swap(part.weights);
+    else if (section == L"roster") target.roster.swap(part.roster);
+    else if (section == L"prefs") target.hiddenSubjects.swap(part.hiddenSubjects);
+    else if (section == L"state") {
+        target.lastSubject.swap(part.lastSubject);
+        target.specialDay = part.specialDate ? part.specialDay : 0;
+        target.specialDate = target.specialDay ? part.specialDate : 0;
+        target.hideMs = part.hideMs;
+        target.adminZoom = part.adminZoom;
     }
+    return true;
+}
 
-    return ParseUtf8(ToUtf8Text(WToUtf8(res)));
+bool Data_UpdateSection(const std::wstring &section, const std::wstring &body, std::wstring *error)
+{
+    if (error) error->clear();
+    if (!KnownSection(section)) return SectionError(error, section, 1, L"不支持的数据段");
+    const auto lines = TextLines(body);
+    if (!ReadSection(g_data, section, lines, 0, lines.size(), false, error)) return false;
+    Data_Normalize();
+    g_dataDirty = true;
+    return true;
+}
+
+bool Data_UpdateAccounts(const std::wstring &user, const std::wstring &pass,
+                         const std::wstring &teachers, std::wstring *error)
+{
+    if (error) error->clear();
+    if (!LeadingWord(user) || !ConfigWord(pass))
+        return SectionError(error, L"super", 1, L"账号和密码不能为空或含空白，账号不能以 # 或 [ 开头");
+    AppData accounts;
+    accounts.superUser = user;
+    accounts.superPass = pass;
+    const auto lines = TextLines(teachers);
+    if (!ReadSection(accounts, L"teachers", lines, 0, lines.size(), false, error)) return false;
+    g_data.superUser.swap(accounts.superUser);
+    g_data.superPass.swap(accounts.superPass);
+    g_data.teachers.swap(accounts.teachers);
+    Data_Normalize();
+    g_dataDirty = true;
+    return true;
 }
 
 static bool ParseUtf8(const std::string &body)
 {
-    AppData d;
-    d.superUser = L"admin";
-    d.superPass = L"admin888";
-
-    std::wstring all = Utf8ToW(body);
-    std::vector<std::wstring> lines;
-    {
-        std::wstring cur;
-        for (size_t i = 0; i < all.size(); ++i) {
-            if (all[i] == L'\n') { lines.push_back(cur); cur.clear(); }
-            else if (all[i] != L'\r') cur += all[i];
-        }
-        if (!cur.empty()) lines.push_back(cur);
-    }
-
-    std::wstring section;
-    /* 课表原始行（星期 + 各节次内容），等 slots 解析排序后再落地 */
-    std::vector<std::pair<int, std::vector<std::wstring> > > ttRaw;
-    for (size_t li = 0; li < lines.size(); ++li) {
-        std::wstring line = TrimW(lines[li]);
+    if (body.empty() || body.size() > static_cast<size_t>(INT_MAX) || body.find('\0') != std::string::npos) return false;
+    const int bytes = static_cast<int>(body.size());
+    const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, NULL, 0);
+    if (chars <= 0) return false;
+    std::wstring text(chars, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, &text[0], chars) != chars) return false;
+    const auto lines = TextLines(text);
+    std::map<std::wstring, std::pair<size_t, size_t> > spans;
+    std::wstring active;
+    for (size_t index = 0; index < lines.size(); ++index) {
+        const std::wstring line = TrimW(lines[index]);
         if (line.empty() || line[0] == L'#') continue;
-        if (line[0] == L'[') {
-            size_t e = line.find(L']');
-            section = TrimW(line.substr(1, (e == std::wstring::npos ? line.size() : e) - 1));
+        if (line[0] != L'[') {
+            if (active.empty()) return false;
             continue;
         }
-        std::vector<std::wstring> tok = SplitW(line, L" \t");
-        if (tok.empty()) continue;
-
-        if (section == L"super") {
-            if (tok.size() >= 1) d.superUser = tok[0];
-            if (tok.size() >= 2) d.superPass = tok[1];
-        } else if (section == L"students") {
-            for (size_t k = 0; k < tok.size(); ++k) {
-                int sid = _wtoi(tok[k].c_str());
-                if (sid > 0) d.students.push_back(sid);
-            }
-        } else if (section == L"subjects") {
-            d.subjects.push_back(tok[0]);
-        } else if (section == L"teachers") {
-            Teacher t;
-            if (tok.size() >= 1) t.user = tok[0];
-            if (tok.size() >= 2) t.pass = tok[1];
-            if (tok.size() >= 3 && tok[2] != L"-") t.name = tok[2];
-            if (tok.size() >= 4) {
-                std::vector<std::wstring> ss = SplitW(tok[3], L",");
-                for (size_t k = 0; k < ss.size(); ++k) if (ss[k] != L"-") t.subjects.push_back(ss[k]);
-            }
-            if (!t.user.empty()) d.teachers.push_back(t);
-        } else if (section == L"slots") {
-            if (tok.size() >= 3) {
-                TimeSlot t;
-                bool ok1 = false, ok2 = false;
-                t.period   = _wtoi(tok[0].c_str());
-                t.startMin = ParseHHMM(tok[1], &ok1);
-                t.endMin   = ParseHHMM(tok[2], &ok2);
-                if (t.period >= 0 && ok1 && ok2 && t.endMin > t.startMin) d.slots.push_back(t);
-            }
-        } else if (section == L"timetable") {
-            int wd = _wtoi(tok[0].c_str());
-            if (wd >= 1 && wd <= 7) {
-                /* 先原样收下：第 k 个 token 对应「第 k 个节次」，
-                   但节次表可能还没解析完 / 未排序，所以等循环结束再落地。 */
-                std::vector<std::wstring> cells;
-                for (size_t k = 1; k < tok.size(); ++k) cells.push_back(tok[k]);
-                ttRaw.push_back(std::make_pair(wd, cells));
-            }
-        } else if (section == L"weights") {
-            if (tok.size() >= 3) {
-                int sid = _wtoi(tok[1].c_str());
-                double w = _wtof(tok[2].c_str());
-                if (sid > 0 && w >= 0) d.weights[tok[0]][sid] = w;
-            }
-        } else if (section == L"roster") {
-            /* 姓名里不会出现分隔符，所以逗号也当分隔符（方便直接粘 CSV / Excel） */
-            std::vector<std::wstring> rk = SplitW(line, L" \t,");
-            if (rk.size() >= 2) {
-                int sid = _wtoi(rk[0].c_str());
-                if (sid > 0) d.roster[sid] = rk[1];
-            }
-        } else if (section == L"state") {
-            if (tok[0] == L"locked" && tok.size() >= 2) d.lockedSubject = (tok[1] == L"-") ? L"" : tok[1];
-            if (tok[0] == L"last"   && tok.size() >= 2) d.lastSubject   = (tok[1] == L"-") ? L"" : tok[1];
-            if (tok[0] == L"special" && tok.size() >= 2) {
-                int sd = _wtoi(tok[1].c_str());
-                d.specialDay = (sd >= 1 && sd <= 7) ? sd : 0;
-            }
-            if (tok[0] == L"hide_ms" && tok.size() >= 2) {
-                int v = _wtoi(tok[1].c_str());
-                d.hideMs = (v >= 0 && v <= 604800000) ? v : -1;   /* 上限 7 天，与输入框一致 */
-            }
-            if (tok[0] == L"admin_zoom" && tok.size() >= 2) {
-                int v = _wtoi(tok[1].c_str());
-                d.adminZoom = (v >= 70 && v <= 200) ? v : 0;
-            }
-        } else if (section == L"prefs") {
-            /* 每行一个科目名：该科目自动收起为边缘把手 */
-            if (!tok[0].empty() && tok[0][0] != L'#') {
-                std::wstring subj = tok[0];
-                if (!subj.empty()) d.hiddenSubjects.insert(subj);
-            }
-        }
+        if (line.size() < 3 || line.back() != L']') return false;
+        const std::wstring name = TrimW(line.substr(1, line.size() - 2));
+        if (!KnownSection(name) || spans.count(name)) return false;
+        if (!active.empty()) spans[active].second = index;
+        spans[name] = std::make_pair(index + 1, lines.size());
+        active = name;
     }
-
-    if (d.subjects.empty() && d.slots.empty() && d.teachers.empty()) return false;  /* 明显不是有效文件 */
-
-    /* 节次按 period 排序 */
-    for (size_t i = 0; i + 1 < d.slots.size(); ++i)
-        for (size_t j = 0; j + 1 < d.slots.size() - i; ++j)
-            if (d.slots[j].period > d.slots[j+1].period) {
-                TimeSlot t = d.slots[j]; d.slots[j] = d.slots[j+1]; d.slots[j+1] = t;
-            }
-
-    /* 课表落地：第 k 个 token -> 排序后第 k 个节次的 period。
-       这样即使节次表不是连续的 1..8，课表也不会错位。 */
-    for (size_t i = 0; i < ttRaw.size(); ++i) {
-        int wd = ttRaw[i].first;
-        const std::vector<std::wstring> &cells = ttRaw[i].second;
-        for (size_t k = 0; k < cells.size(); ++k) {
-            if (cells[k].empty() || cells[k] == L"-") continue;
-            int period = (k < d.slots.size()) ? d.slots[k].period : (int)k;
-            if (period >= 0) d.timetable[wd][period] = cells[k];
-        }
+    AppData next;
+    next.superUser = L"admin";
+    next.superPass = L"admin888";
+    for (const wchar_t *name : kSectionReadOrder) {
+        const auto found = spans.find(name);
+        if (found != spans.end() && !ReadSection(next, name, lines, found->second.first, found->second.second, true, NULL))
+            return false;
     }
-
-    g_data = d;
-    /* 数据整体更替（文件加载/管理界面改节）：各科目公平袋作废重装，
-       防止袋里留着已删除/已改权重的学号。放在这里而不是 Normalize，
-       是因为 Data_Save 每次也调 Normalize，不该把轮次清零。 */
-    g_bags.clear();
+    if (next.subjects.empty() && next.slots.empty() && next.teachers.empty() && next.students.empty() && next.roster.empty())
+        return false;
+    g_data = std::move(next);
     Data_Normalize();
     return true;
 }
@@ -826,25 +1080,51 @@ static bool ParseUtf8(const std::string &body)
 /* =====================================================================
    7) 文件读写
    ===================================================================== */
-static bool ReadWholeFile(const std::wstring &path, std::string &out)
+static const DWORD kStoreLimit = 32u * 1024u * 1024u;
+static const DWORD kStoreChunk = 64u * 1024u;
+
+struct StoreHandle {
+    HANDLE value;
+    explicit StoreHandle(HANDLE handle = INVALID_HANDLE_VALUE) : value(handle) {}
+    StoreHandle(const StoreHandle &) = delete;
+    StoreHandle &operator=(const StoreHandle &) = delete;
+    bool Close() {
+        HANDLE handle = value;
+        value = INVALID_HANDLE_VALUE;
+        return handle == INVALID_HANDLE_VALUE || CloseHandle(handle) != FALSE;
+    }
+    ~StoreHandle() { Close(); }
+};
+
+static bool StoreReadExact(HANDLE file, char *buffer, size_t remaining)
+{
+    while (remaining) {
+        DWORD count = remaining > kStoreChunk ? kStoreChunk : (DWORD)remaining;
+        DWORD received = 0;
+        if (!ReadFile(file, buffer, count, &received, NULL) || !received) return false;
+        buffer += received;
+        remaining -= received;
+    }
+    return true;
+}
+
+static bool ReadStoreFile(const std::wstring &path, std::string &out, DWORD access)
 {
     out.clear();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); return false; }
-    out.resize((size_t)sz.QuadPart);
-    size_t got = 0;
-    while (got < out.size()) {
-        DWORD rd = 0;
-        DWORD want = (DWORD)((out.size() - got) > 0x10000000 ? 0x10000000 : (out.size() - got));
-        if (!ReadFile(h, &out[got], want, &rd, NULL) || rd == 0) break;
-        got += rd;
-    }
-    out.resize(got);
-    CloseHandle(h);
+    StoreHandle input(CreateFileW(path.c_str(), access, FILE_SHARE_READ, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    LARGE_INTEGER size;
+    if (input.value == INVALID_HANDLE_VALUE || !GetFileSizeEx(input.value, &size) ||
+        size.QuadPart < 0 || size.QuadPart > kStoreLimit) return false;
+    out.resize((size_t)size.QuadPart);
+    bool complete = out.empty() || StoreReadExact(input.value, &out[0], out.size());
+    if (!input.Close() || !complete) { out.clear(); return false; }
     return true;
+}
+
+static bool ReadWholeFile(const std::wstring &path, std::string &out)
+{
+    return ReadStoreFile(path, out, GENERIC_READ);
 }
 
 /* 从原始字节还原成 UTF-8 文本：处理 BOM，UTF-8 不合法时按 GBK 兜底 */
@@ -909,76 +1189,311 @@ static void MigrateInsertPeriod0()
     /* 注意：刻意不动 timetable —— 原有节次维持原编号，早读格为空待填 */
 }
 
-bool Data_Load()
+static std::wstring StoreModulePath()
 {
-    if (g_dataPath.empty()) return false;
-    std::string raw;
-    if (!ReadWholeFile(g_dataPath, raw)) return false;
-    if (!ParseUtf8(ToUtf8Text(raw))) return false;
-    MigrateInsertPeriod0();
-    if (g_dataDirty) Data_Save();         /* 把迁移结果落盘 */
+    std::wstring path(32768, L'\0');
+    DWORD count = GetModuleFileNameW(NULL, &path[0], (DWORD)path.size());
+    if (!count || count >= path.size()) return std::wstring();
+    path.resize(count);
+    return path;
+}
+
+static std::wstring StoreFullPath(const std::wstring &name)
+{
+    if (name.empty() || name.find(L'\0') != std::wstring::npos) return std::wstring();
+    std::wstring path(32768, L'\0');
+    DWORD count = GetFullPathNameW(name.c_str(), (DWORD)path.size(), &path[0], NULL);
+    if (!count || count >= path.size()) return std::wstring();
+    path.resize(count);
+    for (size_t index = 0; index < path.size(); ++index)
+        if (path[index] == L'/') path[index] = L'\\';
+    return path;
+}
+
+static std::wstring StorePathKey(const std::wstring &name)
+{
+    std::wstring path = StoreFullPath(name);
+    if (path.empty()) return path;
+    std::wstring longName(32768, L'\0');
+    DWORD count = GetLongPathNameW(path.c_str(), &longName[0], (DWORD)longName.size());
+    if (count && count < longName.size()) { longName.resize(count); path.swap(longName); }
+    int length = LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, path.c_str(), (int)path.size(), NULL, 0);
+    if (length <= 0) return std::wstring();
+    std::wstring key(length, L'\0');
+    if (LCMapStringW(LOCALE_INVARIANT, LCMAP_UPPERCASE, path.c_str(), (int)path.size(),
+                     &key[0], length) != length) return std::wstring();
+    if (key.compare(0, 8, L"\\\\?\\UNC\\") == 0) return L"\\\\" + key.substr(8);
+    if (key.compare(0, 4, L"\\\\?\\") == 0 && key.size() > 5 && key[5] == L':') return key.substr(4);
+    return key;
+}
+
+enum class StoreEntry { Missing, File, Error };
+
+static StoreEntry InspectStore(const std::wstring &path, DWORD &attributes)
+{
+    attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? StoreEntry::Missing : StoreEntry::Error;
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? StoreEntry::Error : StoreEntry::File;
+}
+
+static bool StoreWriteExact(HANDLE file, const char *buffer, size_t remaining)
+{
+    while (remaining) {
+        DWORD count = remaining > kStoreChunk ? kStoreChunk : (DWORD)remaining;
+        DWORD written = 0;
+        if (!WriteFile(file, buffer, count, &written, NULL) || !written) return false;
+        buffer += written;
+        remaining -= written;
+    }
     return true;
 }
 
-bool Data_Save()
-{    if (g_dataPath.empty()) return false;
-    Data_Normalize();
-
-    std::string body = SerializeUtf8();
-    std::string withBom = "\xEF\xBB\xBF" + body;
-
-    if (FileExists(g_dataPath)) {
-        std::wstring bak = g_dataPath + L".bak";
-        CopyFileW(g_dataPath.c_str(), bak.c_str(), FALSE);
+struct StoreTemp {
+    StoreHandle file;
+    std::wstring name;
+    ~StoreTemp() {
+        file.Close();
+        if (!name.empty()) DeleteFileW(name.c_str());
     }
+    bool Open(const std::wstring &target, bool probe = false) {
+        static volatile LONG sequence = 0;
+        size_t slash = target.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return false;
+        std::wstring prefix = target.substr(0, slash + 1) + L".~cxh-" + IntToW((int)GetCurrentProcessId()) + L"-";
+        for (unsigned attempt = 0; attempt < 128; ++attempt) {
+            std::wstring candidate = prefix + IntToW((int)InterlockedIncrement(&sequence)) + L".tmp";
+            if (lstrcmpiW(candidate.c_str(), target.c_str()) == 0) continue;
+            file.value = CreateFileW(candidate.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | (probe ? DELETE : 0),
+                                     0, NULL, CREATE_NEW, probe ? FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE
+                                                                : FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file.value != INVALID_HANDLE_VALUE) {
+                if (!probe) name.swap(candidate);
+                return true;
+            }
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) break;
+        }
+        return false;
+    }
+    bool Seal(ULONGLONG expected) {
+        LARGE_INTEGER size;
+        bool ok = GetFileSizeEx(file.value, &size) && (ULONGLONG)size.QuadPart == expected && FlushFileBuffers(file.value);
+        return file.Close() && ok;
+    }
+    bool Publish(const std::wstring &target, bool replace) {
+        if (!MoveFileExW(name.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
+            return false;
+        name.clear();
+        return true;
+    }
+};
 
-    HANDLE h = CreateFileW(g_dataPath.c_str(), GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD wr = 0;
-    BOOL ok = WriteFile(h, withBom.data(), (DWORD)withBom.size(), &wr, NULL);
-    CloseHandle(h);
-    if (ok && wr == (DWORD)withBom.size()) { g_dataDirty = false; return true; }
-    return false;
+static bool StageText(StoreTemp &temp, const std::wstring &target, const std::string &bytes)
+{
+    return temp.Open(target) && StoreWriteExact(temp.file.value, bytes.data(), bytes.size()) && temp.Seal(bytes.size());
+}
+
+static bool LockStoreWriter(const std::wstring &path, StoreHandle &lock)
+{
+    std::wstring name = path + L".lock";
+    lock.value = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
+                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (lock.value != INVALID_HANDLE_VALUE) return true;
+    DWORD error = GetLastError();
+    if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return false;
+    lock.value = CreateFileW(name.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    return lock.value != INVALID_HANDLE_VALUE;
+}
+
+static std::wstring g_verifiedPath;
+static std::string g_verifiedImage;
+
+static bool DecodeStore(const std::string &raw, AppData &decoded, bool &needsSave)
+{
+    std::string text = ToUtf8Text(raw);
+    if (text.empty() || text.find('\0') != std::string::npos ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), (int)text.size(), NULL, 0)) return false;
+    bool previousDirty = g_dataDirty;
+    std::swap(g_data, decoded);
+    g_dataDirty = false;
+    bool valid = ParseUtf8(text);
+    if (valid) MigrateInsertPeriod0();
+    needsSave = g_dataDirty;
+    std::swap(g_data, decoded);
+    g_dataDirty = previousDirty;
+    return valid;
+}
+
+static bool AdoptDiskImage(const std::wstring &path, std::string &raw, AppData &decoded, bool needsSave)
+{
+    g_data = std::move(decoded);
+    g_verifiedPath = path;
+    g_verifiedImage.swap(raw);
+    g_dataFromFile = true;
+    g_dataDirty = needsSave;
+    Data_ResetDraws();
+    return !needsSave || Data_Save();
+}
+
+bool Data_Load()
+{
+    const std::wstring path = StoreFullPath(g_dataPath);
+    std::string raw;
+    AppData decoded{};
+    bool needsSave = false;
+    if (path.empty() || !ReadWholeFile(path, raw) || !DecodeStore(raw, decoded, needsSave)) return false;
+    return AdoptDiskImage(path, raw, decoded, needsSave);
+}
+
+static bool WriteActiveStore(bool createOnly)
+{
+    const std::wstring path = StoreFullPath(g_dataPath);
+    StoreHandle lock;
+    if (path.empty() || !LockStoreWriter(path, lock)) return false;
+    DWORD attributes;
+    StoreEntry entry = InspectStore(path, attributes);
+    if (entry == StoreEntry::Error) return false;
+    bool exists = entry == StoreEntry::File;
+    bool tracked = path == g_verifiedPath;
+    std::string previous;
+    if (exists) {
+        if (createOnly || (attributes & FILE_ATTRIBUTE_READONLY) ||
+            !ReadStoreFile(path, previous, GENERIC_READ | DELETE)) return false;
+        if (tracked) {
+            if (previous != g_verifiedImage) return false;
+        } else {
+            AppData checked{};
+            bool needsSave = false;
+            if (!DecodeStore(previous, checked, needsSave)) return false;
+        }
+    } else if (tracked) return false;
+
+    Data_Normalize();
+    std::string next = SerializeUtf8();
+    if (next.empty() || next.size() > kStoreLimit - 3) return false;
+    next.insert(0, "\xEF\xBB\xBF", 3);
+    if (!exists || previous != next) {
+        StoreTemp fresh;
+        if (!StageText(fresh, path, next)) return false;
+        if (exists) {
+            std::wstring backupPath = path + L".bak";
+            StoreTemp backup;
+            if (!StageText(backup, backupPath, previous) || !backup.Publish(backupPath, true)) return false;
+        }
+        if (!fresh.Publish(path, exists)) return false;
+    }
+    g_verifiedPath = path;
+    g_verifiedImage.swap(next);
+    return true;
+}
+
+static bool SaveActiveStore(bool createOnly)
+{
+    bool saved = WriteActiveStore(createOnly);
+    g_dataDirty = !saved;
+    return saved;
+}
+
+bool Data_Save()
+{
+    return SaveActiveStore(false);
 }
 
 /* ---------------- 开机自动启动 ---------------- */
 static const wchar_t *kAutoRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t *kAutoRunVal = L"抽学号浮窗-课表加权版";
 
+static bool StoreAbsolutePath(const std::wstring &path)
+{
+    const wchar_t *separators = L"\\/";
+    return (path.size() >= 3 && path[1] == L':' && path.find_first_of(separators, 2) == 2) ||
+           (path.size() >= 2 && path.find_first_of(separators) == 0 && path.find_first_of(separators, 1) == 1);
+}
+
+static bool RunCommandMatches(const std::wstring &value, const std::wstring &selfKey)
+{
+    std::wstring command = TrimW(value);
+    if (command.empty()) return false;
+    if (command[0] == L'"') {
+        size_t end = command.find(L'"', 1);
+        if (end == std::wstring::npos || (end + 1 < command.size() && command[end + 1] != L' ' && command[end + 1] != L'\t'))
+            return false;
+        std::wstring target = command.substr(1, end - 1);
+        return StoreAbsolutePath(target) && StorePathKey(target) == selfKey;
+    }
+    if (!StoreAbsolutePath(command)) return false;
+    std::wstring resolved(32768, L'\0');
+    size_t word = 0;
+    while (word != std::wstring::npos) {
+        size_t end = command.find_first_of(L" \t", word);
+        std::wstring prefix = command.substr(0, end);
+        DWORD count = SearchPathW(NULL, prefix.c_str(), L".exe", (DWORD)resolved.size(), &resolved[0], NULL);
+        if (count && count < resolved.size()) { resolved.resize(count); return StorePathKey(resolved) == selfKey; }
+        if (end == std::wstring::npos) break;
+        word = command.find_first_not_of(L" \t", end);
+    }
+    return false;
+}
+
+static LONG QueryRunOwner(HKEY key, bool &ours)
+{
+    ours = false;
+    std::wstring value(32768, L'\0');
+    DWORD type = 0, bytes = (DWORD)(value.size() * sizeof(wchar_t));
+    LONG result = RegQueryValueExW(key, kAutoRunVal, NULL, &type, (BYTE *)&value[0], &bytes);
+    if (result != ERROR_SUCCESS) return result;
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return ERROR_SUCCESS;
+    if (bytes % sizeof(wchar_t)) return ERROR_INVALID_DATA;
+    value.resize(bytes / sizeof(wchar_t));
+    while (!value.empty() && value.back() == L'\0') value.pop_back();
+    if (value.find(L'\0') != std::wstring::npos) return ERROR_INVALID_DATA;
+    if (type == REG_EXPAND_SZ) {
+        std::wstring expanded(32768, L'\0');
+        DWORD count = ExpandEnvironmentStringsW(value.c_str(), &expanded[0], (DWORD)expanded.size());
+        if (!count || count > expanded.size()) return ERROR_INVALID_DATA;
+        expanded.resize(count - 1);
+        value.swap(expanded);
+    }
+    std::wstring selfKey = StorePathKey(StoreModulePath());
+    if (selfKey.empty()) return ERROR_INVALID_DATA;
+    ours = RunCommandMatches(value, selfKey);
+    return ERROR_SUCCESS;
+}
+
 bool Data_AutoStartSet(bool on)
 {
-    HKEY hk;
-    LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, kAutoRunKey, 0, KEY_SET_VALUE, &hk);
-    if (r != ERROR_SUCCESS) return false;
-    bool ok = false;
+    HKEY key;
     if (on) {
-        wchar_t p[MAX_PATH];
-        DWORD n = GetModuleFileNameW(NULL, p, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) {
-            std::wstring v = L"\"" + std::wstring(p) + L"\"";   /* 加引号，路径含空格也安全 */
-            r = RegSetValueExW(hk, kAutoRunVal, 0, REG_SZ,
-                               (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
-            ok = (r == ERROR_SUCCESS);
-        }
-    } else {
-        r = RegDeleteValueW(hk, kAutoRunVal);
-        ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND);
+        std::wstring module = StoreModulePath();
+        if (module.empty()) return false;
+        std::wstring command = L"\"" + module + L"\"";
+        LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, kAutoRunKey, 0, NULL, REG_OPTION_NON_VOLATILE,
+                                      KEY_SET_VALUE, NULL, &key, NULL);
+        if (result != ERROR_SUCCESS) return false;
+        result = RegSetValueExW(key, kAutoRunVal, 0, REG_SZ, (const BYTE *)command.c_str(),
+                                (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+        return result == ERROR_SUCCESS;
     }
-    RegCloseKey(hk);
-    return ok;
+    LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, kAutoRunKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND) return true;
+    if (result != ERROR_SUCCESS) return false;
+    bool ours = false;
+    result = QueryRunOwner(key, ours);
+    if (result == ERROR_SUCCESS && ours) result = RegDeleteValueW(key, kAutoRunVal);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
 }
 
 bool Data_AutoStartIsOn()
 {
-    HKEY hk;
-    LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, kAutoRunKey, 0, KEY_QUERY_VALUE, &hk);
-    if (r != ERROR_SUCCESS) return false;
-    wchar_t buf[MAX_PATH * 2];
-    DWORD sz = sizeof(buf);
-    r = RegQueryValueExW(hk, kAutoRunVal, 0, NULL, (BYTE*)buf, &sz);
-    RegCloseKey(hk);
-    return (r == ERROR_SUCCESS);
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kAutoRunKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    bool ours = false;
+    LONG result = QueryRunOwner(key, ours);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS && ours;
 }
 
 /* ---------------- 使用偏好：按科目收起 ---------------- */
@@ -990,8 +1505,8 @@ bool SubjectIsHidden(const std::wstring &s)
 void SubjectSetHidden(const std::wstring &s, bool hidden, bool save)
 {
     if (s.empty()) return;
-    if (hidden) g_data.hiddenSubjects.insert(s);
-    else        g_data.hiddenSubjects.erase(s);
+    bool changed = hidden ? g_data.hiddenSubjects.insert(s).second : g_data.hiddenSubjects.erase(s) != 0;
+    if (changed) g_dataDirty = true;
     if (save) Data_Save();
 }
 
@@ -1030,52 +1545,184 @@ bool HiddenSubjectsApply(const std::wstring &body)
 
 static bool DirWritable(const std::wstring &dir)
 {
-    std::wstring probe = JoinPath(dir, L"chouxuehao-writetest.tmp");
-    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    DeleteFileW(probe.c_str());
+    StoreTemp probe;
+    return probe.Open(JoinPath(dir, L"chouxuehao-data.txt"), true) && probe.file.Close();
+}
+
+static bool EnsureStoreDirectory(const std::wstring &dir)
+{
+    DWORD attributes = GetFileAttributesW(dir.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (CreateDirectoryW(dir.c_str(), NULL)) return true;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+    attributes = GetFileAttributesW(dir.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static bool StoreSeek(HANDLE file, LONGLONG offset)
+{
+    LARGE_INTEGER position;
+    position.QuadPart = offset;
+    return SetFilePointerEx(file, position, NULL, FILE_BEGIN) != FALSE;
+}
+
+static bool StoreImageLayout(HANDLE file, LONGLONG &baseBytes, DWORD &snapshotBytes)
+{
+    LARGE_INTEGER size;
+    char trailer[12];
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 12 || !StoreSeek(file, size.QuadPart - 12) ||
+        !StoreReadExact(file, trailer, sizeof(trailer))) return false;
+    baseBytes = size.QuadPart;
+    snapshotBytes = 0;
+    for (size_t index = 0; index < sizeof(kMagic); ++index)
+        if (trailer[4 + index] != kMagic[index]) return true;
+    DWORD length = 0;
+    for (unsigned index = 0; index < 4; ++index) length |= (DWORD)(unsigned char)trailer[index] << (8 * index);
+    if (!length || length > kStoreLimit || (LONGLONG)length + 12 >= baseBytes) return false;
+    baseBytes -= length + 12;
+    snapshotBytes = length;
     return true;
 }
 
-void Data_Bootstrap()
+static bool ReadStoreSnapshot(const std::wstring &module, std::string &image)
 {
-    std::wstring dir = ExeDir();
-    if (!DirWritable(dir)) {
-        /* 回退到用户目录（比如 exe 放在只读盘上） */
-        wchar_t buf[MAX_PATH * 2];
-        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2 - 1);
-        if (n > 0 && n < MAX_PATH * 2) {
-            std::wstring base = buf;
-            std::wstring sub = JoinPath(base, L"ChouXuehao");
-            CreateDirectoryW(sub.c_str(), NULL);
-            dir = sub;
+    image.clear();
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    LONGLONG baseBytes;
+    DWORD length;
+    if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, length)) return false;
+    image.resize(length);
+    bool ok = !length || (StoreSeek(input.value, baseBytes) && StoreReadExact(input.value, &image[0], length));
+    if (!input.Close() || !ok) { image.clear(); return false; }
+    return true;
+}
+
+static bool HashSiblingDeployment(HCRYPTHASH hash, HANDLE module)
+{
+    LONGLONG offset;
+    DWORD length;
+    LARGE_INTEGER remaining;
+    if (StoreImageLayout(module, offset, length)) remaining.QuadPart = length;
+    else {
+        offset = 0;
+        if (!GetFileSizeEx(module, &remaining) || remaining.QuadPart <= 0) return false;
+    }
+    if (!CryptHashData(hash, (const BYTE *)&remaining.QuadPart, sizeof(remaining.QuadPart), 0) || !StoreSeek(module, offset))
+        return false;
+    char chunk[kStoreChunk];
+    while (remaining.QuadPart > 0) {
+        DWORD count = remaining.QuadPart > kStoreChunk ? kStoreChunk : (DWORD)remaining.QuadPart;
+        if (!StoreReadExact(module, chunk, count) || !CryptHashData(hash, (const BYTE *)chunk, count, 0)) return false;
+        remaining.QuadPart -= count;
+    }
+    return true;
+}
+
+static bool DeploymentId(const std::wstring &module, bool sibling, const std::string &image, std::wstring &id)
+{
+    std::wstring path = StorePathKey(module);
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    BY_HANDLE_FILE_INFORMATION info;
+    if (path.empty() || input.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(input.value, &info)) return false;
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    if (!CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return false;
+    BYTE kind = sibling ? 2 : (image.empty() ? 0 : 1);
+    BYTE digest[32];
+    DWORD size = sizeof(digest);
+    bool ok = CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
+              CryptHashData(hash, (const BYTE *)path.c_str(), (DWORD)((path.size() + 1) * sizeof(wchar_t)), 0) &&
+              CryptHashData(hash, (const BYTE *)&info.dwVolumeSerialNumber, sizeof(info.dwVolumeSerialNumber), 0) &&
+              CryptHashData(hash, &kind, sizeof(kind), 0) && (!sibling || HashSiblingDeployment(hash, input.value)) &&
+              (image.empty() || CryptHashData(hash, (const BYTE *)image.data(), (DWORD)image.size(), 0)) &&
+              CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
+    if (hash) CryptDestroyHash(hash);
+    CryptReleaseContext(provider, 0);
+    if (!ok) return false;
+    static const wchar_t digits[] = L"0123456789abcdef";
+    id.clear();
+    for (DWORD index = 0; index < size; ++index) {
+        id += digits[digest[index] >> 4];
+        id += digits[digest[index] & 15];
+    }
+    return true;
+}
+
+static bool WritableCache(const std::wstring &module, bool sibling, const std::string &image, std::wstring &dir)
+{
+    std::wstring profile(32768, L'\0');
+    DWORD count = GetEnvironmentVariableW(L"LOCALAPPDATA", &profile[0], (DWORD)profile.size());
+    if (!count || count >= profile.size()) return false;
+    profile.resize(count);
+    if (!StoreAbsolutePath(profile)) return false;
+    profile = StoreFullPath(profile);
+    std::wstring id;
+    if (profile.empty() || !DeploymentId(module, sibling, image, id)) return false;
+    std::wstring base = JoinPath(profile, L"ChouXuehao");
+    dir = JoinPath(base, id);
+    return EnsureStoreDirectory(base) && EnsureStoreDirectory(dir) && DirWritable(dir);
+}
+
+bool Data_Bootstrap(const std::wstring &directory)
+{
+    g_dataPath.clear();
+    g_verifiedPath.clear();
+    g_verifiedImage.clear();
+    const bool isolated = !directory.empty();
+    std::wstring module, dir;
+    if (isolated) {
+        dir = StoreFullPath(directory);
+        if (dir.empty() || !EnsureStoreDirectory(dir)) return false;
+    } else {
+        module = StoreModulePath();
+        size_t slash = module.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return false;
+        dir = module.substr(0, slash + 1);
+    }
+    const std::wstring filename = L"chouxuehao-data.txt";
+    const std::wstring source = JoinPath(dir, filename);
+    DWORD attributes;
+    StoreEntry entry = InspectStore(source, attributes);
+    if (entry == StoreEntry::Error) return false;
+    bool sibling = entry == StoreEntry::File;
+    bool local = (!sibling || !(attributes & FILE_ATTRIBUTE_READONLY)) && DirWritable(dir);
+    if (!local && isolated) return false;
+    if (local && sibling) { g_dataPath = source; return Data_Load(); }
+
+    std::string image;
+    if (sibling) {
+        if (!ReadWholeFile(source, image)) return false;
+    } else if (!isolated && !ReadStoreSnapshot(module, image)) return false;
+    AppData decoded{};
+    bool needsSave = false;
+    if ((sibling || !image.empty()) && !DecodeStore(image, decoded, needsSave)) return false;
+
+    std::wstring destination = source;
+    if (!local) {
+        std::wstring cache;
+        if (!WritableCache(module, sibling, image, cache)) return false;
+        destination = JoinPath(cache, filename);
+        StoreEntry cached = InspectStore(destination, attributes);
+        if (cached == StoreEntry::Error) return false;
+        if (cached == StoreEntry::File) {
+            if (attributes & FILE_ATTRIBUTE_READONLY) return false;
+            g_dataPath = destination;
+            return Data_Load();
         }
     }
-    g_dataPath = JoinPath(dir, L"chouxuehao-data.txt");
-
-    if (FileExists(g_dataPath) && Data_Load()) {
-        g_dataFromFile = true;
-        return;
+    if (sibling) {
+        StoreTemp copy;
+        if (!StageText(copy, destination, image) || !copy.Publish(destination, false)) return false;
+        g_dataPath = destination;
+        return AdoptDiskImage(destination, image, decoded, needsSave);
     }
-
-    /* 没有数据文件：看 exe 里有没有固化快照 */
-    std::vector<char> inlineData;
-    if (Embed_ReadInline(inlineData) && !inlineData.empty()) {
-        std::string body(inlineData.begin(), inlineData.end());
-        if (ParseUtf8(ToUtf8Text(body))) {
-            g_dataFromFile = false;
-            Data_Save();                 /* 首次运行自动展开出数据文件 */
-            return;
-        }
-    }
-
-    /* 全新：用预置示例数据 */
-    Data_SeedDefaults(g_data);
-    Data_Normalize();
+    if (image.empty()) Data_SeedDefaults(decoded);
+    g_data = std::move(decoded);
+    g_dataPath = destination;
     g_dataFromFile = false;
-    Data_Save();
+    g_dataDirty = true;
+    Data_ResetDraws();
+    return SaveActiveStore(true);
 }
 
 /* =====================================================================
@@ -1124,62 +1771,40 @@ bool Embed_ReadInline(std::vector<char> &out)
 bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err)
 {
     err.clear();
-
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(NULL, buf, MAX_PATH * 2 - 1);
-    buf[n] = 0;
-    std::wstring self = buf;
-
-    HANDLE h = CreateFileW(self.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) { err = L"打不开自身文件"; return false; }
-    LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
-    long long total = sz.QuadPart;
-
-    /* 如果自身已经带数据块，先把它去掉，避免叠加 */
-    std::vector<char> oldBlock;
-    if (Embed_ReadInline(oldBlock) && !oldBlock.empty())
-        total -= (long long)oldBlock.size() + 12;
-    if (total <= 0) { CloseHandle(h); err = L"自身文件长度异常"; return false; }
-
+    const std::wstring module = StoreModulePath();
+    const std::wstring destination = StoreFullPath(outPath);
+    const std::wstring selfKey = StorePathKey(module);
+    const std::wstring targetKey = StorePathKey(destination);
+    if (selfKey.empty() || targetKey.empty()) { err = L"无法确定导出路径"; return false; }
+    if (selfKey == targetKey) { err = L"不能覆盖正在运行的程序"; return false; }
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    LONGLONG baseBytes;
+    DWORD oldLength;
+    if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, oldLength) || !StoreSeek(input.value, 0)) {
+        err = L"无法完整读取程序或原有快照"; return false;
+    }
     std::string body = SerializeUtf8();
+    if (body.empty() || body.size() > kStoreLimit - 3) { err = L"快照为空或超过大小限制"; return false; }
+    char trailer[12];
+    DWORD length = (DWORD)body.size();
+    for (unsigned index = 0; index < 4; ++index) trailer[index] = (char)((length >> (8 * index)) & 0xff);
+    for (size_t index = 0; index < sizeof(kMagic); ++index) trailer[4 + index] = kMagic[index];
 
-    HANDLE o = CreateFileW(outPath.c_str(), GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (o == INVALID_HANDLE_VALUE) { CloseHandle(h); err = L"目标文件无法写入"; return false; }
-
-    bool ok = true;
-    const DWORD CH = 1 << 20;
-    std::vector<char> chunk(CH);
-    long long remain = total;
-    LARGE_INTEGER p;
-    p.QuadPart = 0;
-    SetFilePointerEx(h, p, NULL, FILE_BEGIN);
-    while (remain > 0 && ok) {
-        DWORD want = (DWORD)(remain > CH ? CH : remain);
-        DWORD rd = 0, wr = 0;
-        if (!ReadFile(h, &chunk[0], want, &rd, NULL) || rd == 0) { ok = false; break; }
-        if (!WriteFile(o, &chunk[0], rd, &wr, NULL) || wr != rd) { ok = false; break; }
-        remain -= rd;
+    StoreTemp output;
+    if (!output.Open(destination)) { err = L"无法在目标目录创建临时文件"; return false; }
+    char chunk[kStoreChunk];
+    LONGLONG remaining = baseBytes;
+    while (remaining > 0) {
+        DWORD count = remaining > kStoreChunk ? kStoreChunk : (DWORD)remaining;
+        if (!StoreReadExact(input.value, chunk, count) || !StoreWriteExact(output.file.value, chunk, count)) {
+            err = L"复制程序失败，目标文件未替换"; return false;
+        }
+        remaining -= count;
     }
-
-    if (ok) {
-        char tr[12];
-        unsigned int len = (unsigned int)body.size();
-        tr[0] = (char)(len & 0xFF);
-        tr[1] = (char)((len >> 8) & 0xFF);
-        tr[2] = (char)((len >> 16) & 0xFF);
-        tr[3] = (char)((len >> 24) & 0xFF);
-        for (int i = 0; i < 8; ++i) tr[4 + i] = kMagic[i];
-        DWORD wr = 0;
-        if (!WriteFile(o, body.data(), (DWORD)body.size(), &wr, NULL) || wr != body.size()) ok = false;
-        wr = 0;
-        if (ok && (!WriteFile(o, tr, 12, &wr, NULL) || wr != 12)) ok = false;
+    if (!StoreWriteExact(output.file.value, body.data(), body.size()) || !StoreWriteExact(output.file.value, trailer, sizeof(trailer)) ||
+        !output.Seal((ULONGLONG)baseBytes + body.size() + sizeof(trailer)) || !input.Close()) {
+        err = L"快照未能完整写入，目标文件未替换"; return false;
     }
-
-    CloseHandle(o);
-    CloseHandle(h);
-    if (!ok) { DeleteFileW(outPath.c_str()); err = L"写入过程中出错"; return false; }
+    if (!output.Publish(destination, true)) { err = L"无法替换目标文件，请检查权限或占用情况"; return false; }
     return true;
 }
