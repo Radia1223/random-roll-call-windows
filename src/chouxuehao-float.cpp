@@ -127,7 +127,6 @@ static int         g_collapseDate    = 0;
    优先级高于按科目的自动判定（自动判定见 RefreshCollapse）。 */
 static bool        g_manualCollapsed = false;
 struct BallPosition { int x, y; bool flip; };
-static BallPosition g_expandedPos = {};
 
 /* 抽奖粒子 */
 struct Confetti { float x, y, vx, vy, rot, vr, s; BYTE r, g, b; };
@@ -316,22 +315,15 @@ static bool HitHandle(int x, int y)
            y >= hy - S(2) && y <= hy + hh + S(2);
 }
 
-/* 进入收起态：把把手平移、吸附到就近的屏幕左右边缘。
-   窗口本体是 layered 透明的，收起时大部分可以伸出屏外，只要把手中心贴边即可。 */
-static void SnapHandleToEdge()
+/* 保存和展开都以拖动后的把手为准，只计算位置，不改变收起状态。
+   与 ClampPos 一样取当前显示器的工作区，避免跨屏跳转。 */
+static BallPosition ExpandedPositionFromEdge()
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int cx = g_winX + S(BallCX());        /* 球心当前屏幕 X（改 flip 前取值） */
-
-    bool toRight = (cx > vx + vw / 2);    /* 就近贴边：过中线贴右，否则贴左 */
-    g_flip = toRight;                     /* 贴右->球在窗口右侧->箭头朝左指屏内 */
-    int halfW = S((float)L_HANDLE_W) / 2;
-    int edge  = toRight ? (vx + vw - halfW - S(2.0f))
-                        : (vx + halfW + S(2.0f));
-    g_winX = edge - S(BallCX());          /* 平移窗口使把手中心正好落在边缘 */
-    /* 收起态退出时仍保存展开位置：按就近展开规则预先记下 */
-    g_expandedPos = BallPosition{toRight ? (vx + vw - g_W) : vx, g_winY, toRight};
+    const POINT handle = BallScreenPoint();
+    const RECT work = WorkAreaAt(handle);
+    const bool toRight = OnRightHalf(handle.x, work);
+    const int edgeX = toRight ? work.right - g_W : work.left;
+    return BallPosition{edgeX, g_winY, toRight};
 }
 
 /* 退出收起态：就近展开——球从把手当前贴的那一侧就地弹出，不再回到收起前的坐标。
@@ -341,15 +333,11 @@ static void SnapHandleToEdge()
    仍为 true，必须先置 false，否则 ClampPos 会走"把手贴边"分支把位置改回去。 */
 static void RestoreBallFromEdge()
 {
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int handleX = g_winX + S(BallCX());   /* 把手中心当前屏幕 X */
-    bool toRight = (handleX > vx + vw / 2);
-
+    const BallPosition position = ExpandedPositionFromEdge();
     g_collapsed = false;                  /* 让 ClampPos 按展开态夹取 */
-    g_flip = toRight;                     /* 面板朝屏幕内侧 */
-    g_winX = toRight ? (vx + vw - g_W) : vx;   /* 窗口整体贴回该侧边缘 */
-    /* g_winY 不动：就地展开，保持把手的竖直位置 */
+    g_flip = position.flip;               /* 面板朝屏幕内侧 */
+    g_winX = position.x;
+    g_winY = position.y;
     ClampPos();
 }
 
@@ -1148,10 +1136,15 @@ static bool WritePositionDword(HKEY key, const wchar_t *name, DWORD value)
     return RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE*)&value, sizeof(value)) == ERROR_SUCCESS;
 }
 
+static BallPosition PositionToSave()
+{
+    if (g_collapsed) return ExpandedPositionFromEdge();
+    return BallPosition{g_big ? g_winXSave : g_winX, g_big ? g_winYSave : g_winY, g_flip};
+}
+
 static void SavePos()
 {
-    const BallPosition position = g_collapsed ? g_expandedPos : BallPosition{
-        g_big ? g_winXSave : g_winX, g_big ? g_winYSave : g_winY, g_flip};
+    const BallPosition position = PositionToSave();
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_PATH, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
         const bool saved = WritePositionDword(key, L"x", (DWORD)position.x) &&
@@ -1377,8 +1370,8 @@ static bool RefreshCollapse()
 
     if (want) {
         /* 收起：把手吸附到就近屏幕边缘；结果面板一并撤掉 */
-        SnapHandleToEdge();
         g_collapsed = true;
+        ClampPos();     /* 与拖动把手一样，按当前显示器的工作区贴边 */
         g_drawing  = false;
         g_result   = -1;
         g_target   = 0;
