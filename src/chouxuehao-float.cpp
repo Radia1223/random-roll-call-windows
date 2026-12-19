@@ -573,7 +573,7 @@ static void DrawPanel(Graphics &g)
         g.FillPath(&cbg, &cp);
         RectF ctr(bx, by + (g_pressClose ? S(1.0f) : 0.0f), bw, bh);
         SolidBrush cxt(Color(255, 235, 240, 255));
-        g.DrawString(L"✕", -1, g_fontTiny, ctr, &sf, &cxt);
+        g.DrawString(L"×", -1, g_fontTiny, ctr, &sf, &cxt);
     }
 
     const wchar_t *cap = g_drawing ? L"抽取中" : g_resultCaption.c_str();
@@ -606,7 +606,7 @@ static void DrawPanel(Graphics &g)
             g.DrawPath(&wbp, &wp);
             SolidBrush wbt(Color(255, 225, 205, 255));
             RectF wtr(wx, wy + (g_pressWrong ? S(1.0f) : 0.0f), ww, wh);
-            g.DrawString(L"✕ 答错加权", -1, g_fontTiny, wtr, &sf, &wbt);
+            g.DrawString(L"× 答错加权", -1, g_fontTiny, wtr, &sf, &wbt);
         } else if (!g_lotteryAnim) {
             float wx, wy, ww, wh;
             WrongBtnRect(wx, wy, ww, wh);
@@ -1984,6 +1984,75 @@ static void EnableDPIAwareness()
     if (fn) fn();
 }
 
+/* 浮窗字体：整套字体都创建成功才保留，否则换下一个字体族。 */
+static void FreeFloatFonts()
+{
+    delete g_fontBig;       g_fontBig = NULL;
+    delete g_fontSmall;     g_fontSmall = NULL;
+    delete g_fontBall;      g_fontBall = NULL;
+    delete g_fontTiny;      g_fontTiny = NULL;
+    delete g_fontName;      g_fontName = NULL;
+    delete g_fontGiant;     g_fontGiant = NULL;
+    delete g_fontGiantGlow; g_fontGiantGlow = NULL;
+    delete g_family;        g_family = NULL;
+}
+
+static Font *MakeFloatFont(float size, bool bold = false)
+{
+    if (bold) {
+        Font *font = new Font(g_family, S(size), FontStyleBold, UnitPixel);
+        if (font && font->GetLastStatus() == Ok) return font;
+        delete font;     /* 粗体创建失败，退回常规字形 */
+    }
+    Font *font = new Font(g_family, S(size), FontStyleRegular, UnitPixel);
+    if (font && font->GetLastStatus() == Ok) return font;
+    delete font;
+    return NULL;
+}
+
+/* 接管传入的字体族，失败时一并释放。 */
+static bool TryFloatFonts(FontFamily *family)
+{
+    if (!family || !family->IsAvailable()) {
+        delete family;
+        return false;
+    }
+    g_family = family;
+    const bool bold = family->IsStyleAvailable(FontStyleBold) != FALSE;
+    g_fontBig       = MakeFloatFont(38.0f, bold);
+    g_fontSmall     = MakeFloatFont(15.0f);
+    g_fontBall      = MakeFloatFont(24.0f, bold);
+    g_fontTiny      = MakeFloatFont(13.0f);
+    g_fontName      = MakeFloatFont(26.0f, bold);
+    g_fontGiant     = MakeFloatFont(96.0f, bold);
+    g_fontGiantGlow = MakeFloatFont(112.0f, bold);
+    if (g_fontBig && g_fontSmall && g_fontBall && g_fontTiny && g_fontName &&
+        g_fontGiant && g_fontGiantGlow) return true;
+    FreeFloatFonts();
+    return false;
+}
+
+static bool InitFloatFonts()
+{
+    static const wchar_t *const names[] = {
+        L"Microsoft YaHei UI", L"Microsoft YaHei", L"SimSun",
+        L"Noto Sans CJK SC", L"Noto Sans SC", L"Source Han Sans SC",
+        L"SimHei", L"DengXian", L"WenQuanYi Micro Hei", L"Noto Serif CJK SC"
+    };
+    for (const wchar_t *name : names) {
+        if (TryFloatFonts(new FontFamily(name))) return true;
+    }
+
+    /* 系统字体族由 GDI+ 管理，只接管克隆件。 */
+    const FontFamily *const generic[] = {
+        FontFamily::GenericSansSerif(), FontFamily::GenericSerif(), FontFamily::GenericMonospace()
+    };
+    for (const FontFamily *family : generic) {
+        if (family && TryFloatFonts(family->Clone())) return true;
+    }
+    return false;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 {
     /* ---------------- 单实例保护 ----------------
@@ -2029,26 +2098,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
     /* 启动失败就别往下走了：后面每一个 new Font / new Bitmap 都会失效，
        而且 GdiplusShutdown(0) 的行为没有定义 */
     if (GdiplusStartup(&token, &gsi, NULL) != Ok || token == 0) {
+        TimerPrecision(false);
         MessageBoxW(NULL, L"GDI+ 初始化失败，程序无法启动。", L"抽学号", MB_ICONERROR | MB_OK);
         return 1;
     }
 
-    g_family = new FontFamily(L"Microsoft YaHei UI");
-    if (!g_family->IsAvailable()) {
-        delete g_family;
-        g_family = new FontFamily(L"Microsoft YaHei");
+    if (!InitFloatFonts()) {
+        GdiplusShutdown(token);
+        TimerPrecision(false);
+        MessageBoxW(NULL, L"无法创建浮窗字体，请检查系统字体。", L"抽学号", MB_ICONERROR | MB_OK);
+        return 1;
     }
-    if (!g_family->IsAvailable()) {
-        delete g_family;
-        g_family = new FontFamily(L"SimSun");
-    }
-    g_fontBig   = new Font(g_family, S(38.0f), FontStyleBold, UnitPixel);
-    g_fontSmall = new Font(g_family, S(15.0f), FontStyleRegular, UnitPixel);
-    g_fontBall  = new Font(g_family, S(24.0f), FontStyleBold, UnitPixel);
-    g_fontTiny  = new Font(g_family, S(13.0f), FontStyleRegular, UnitPixel);
-    g_fontName  = new Font(g_family, S(26.0f), FontStyleBold, UnitPixel);  /* 抽中姓名：更大 */
-    g_fontGiant     = new Font(g_family, S(96.0f),  FontStyleBold, UnitPixel);
-    g_fontGiantGlow = new Font(g_family, S(112.0f), FontStyleBold, UnitPixel);
 
     LoadPos();
     ClampPos();
@@ -2071,7 +2131,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
         WS_POPUP,
         g_winX, g_winY, g_W, g_H,
         NULL, NULL, hInstance, NULL);
-    if (!g_hwnd) return 1;
+    if (!g_hwnd) {
+        FreeFloatFonts();
+        GdiplusShutdown(token);
+        TimerPrecision(false);
+        return 1;
+    }
 
     screen = GetDC(NULL);
     g_memDC = CreateCompatibleDC(screen);
@@ -2082,7 +2147,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
         MessageBoxW(NULL, L"创建绘图缓冲区失败（内存不足？），程序无法启动。",
                     L"抽学号", MB_ICONERROR | MB_OK);
         DestroyWindow(g_hwnd);
-        GdiplusShutdown(token);          /* 字体等 GDI+ 对象在下面才创建，先只放 GDI+ */
+        FreeFloatFonts();
+        GdiplusShutdown(token);
+        TimerPrecision(false);
         return 1;
     }
 
@@ -2168,14 +2235,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
     if (g_hbmp)  DeleteObject(g_hbmp);
     if (g_memDC) DeleteDC(g_memDC);
     g_bmp = NULL; g_hbmp = NULL; g_memDC = NULL; g_bits = NULL;
-    delete g_fontBig;
-    delete g_fontSmall;
-    delete g_fontBall;
-    delete g_fontTiny;
-    delete g_fontName;
-    delete g_fontGiant;
-    delete g_fontGiantGlow;
-    delete g_family;
+    FreeFloatFonts();
     GdiplusShutdown(token);
     TimerPrecision(false);
     return 0;
