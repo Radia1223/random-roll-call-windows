@@ -38,6 +38,34 @@ std::wstring g_dataPath;
 bool         g_dataFromFile = false;
 bool         g_dataDirty    = false;
 bool         g_adminOpen    = false;
+std::wstring g_lastDataError;
+
+static FILETIME g_loadedWriteTime    = {};
+static DWORD    g_loadedFileSizeLow  = 0;
+static DWORD    g_loadedFileSizeHigh = 0;
+static bool     g_hasLoadedStamp     = false;
+
+static FILETIME g_failedWriteTime    = {};
+static DWORD    g_failedFileSizeLow  = 0;
+static DWORD    g_failedFileSizeHigh = 0;
+static bool     g_hasFailedStamp     = false;
+
+static bool QueryFileStamp(const std::wstring &path, FILETIME &mtime, DWORD &sizeLow, DWORD &sizeHigh)
+{
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    mtime = info.ftLastWriteTime;
+    sizeLow = info.nFileSizeLow;
+    sizeHigh = info.nFileSizeHigh;
+    return true;
+}
+
+static void RecordLoadedStamp(const std::wstring &path)
+{
+    g_hasLoadedStamp = QueryFileStamp(path, g_loadedWriteTime, g_loadedFileSizeLow, g_loadedFileSizeHigh);
+    g_hasFailedStamp = false;
+}
 
 static const char kMagic[8] = { 'C','X','H','D','A','T','A','1' };
 
@@ -172,6 +200,25 @@ static bool ParseNonnegativeInt(const std::wstring &text, int &result)
         value = value * 10 + digit;
     }
     result = value;
+    return true;
+}
+
+static bool ParseSignedInt(const std::wstring &text, int &result)
+{
+    if (text.empty()) return false;
+    const bool neg = (text[0] == L'-');
+    const size_t start = neg ? 1 : 0;
+    if (start >= text.size()) return false;
+    const unsigned limit = neg ? static_cast<unsigned>(INT_MAX) + 1u : static_cast<unsigned>(INT_MAX);
+    unsigned value = 0;
+    for (size_t i = start; i < text.size(); ++i) {
+        const wchar_t ch = text[i];
+        if (ch < L'0' || ch > L'9') return false;
+        const unsigned digit = static_cast<unsigned>(ch - L'0');
+        if (value > (limit - digit) / 10u) return false;
+        value = value * 10u + digit;
+    }
+    result = neg ? (value == limit ? INT_MIN : -static_cast<int>(value)) : static_cast<int>(value);
     return true;
 }
 
@@ -683,6 +730,11 @@ static std::wstring SerializeText()
     out += L"special_date " + IntToW(g_data.specialDate) + L"\n";
     out += L"hide_ms " + IntToW(g_data.hideMs) + L"\n";      /* -1 = 未设置 */
     out += L"admin_zoom " + IntToW(g_data.adminZoom) + L"\n";/* 0 = 未设置 */
+    if (g_data.hasWinPos) {
+        out += L"win_x " + IntToW(g_data.winX) + L"\n";
+        out += L"win_y " + IntToW(g_data.winY) + L"\n";
+        out += L"win_flip " + IntToW(g_data.winFlip ? 1 : 0) + L"\n";
+    }
     out += L"\n";
 
     out += L"[prefs]\n";
@@ -867,12 +919,21 @@ static bool ReadStateValue(AppData &part, const std::wstring &key, const std::ws
         return true;
     }
     if (key == L"hide_ms" && token == L"-1") { part.hideMs = -1; return true; }
+    if (key == L"win_x" || key == L"win_y") {
+        int signedVal = 0;
+        if (!ParseSignedInt(token, signedVal)) return false;
+        if (key == L"win_x") part.winX = signedVal;
+        else part.winY = signedVal;
+        part.hasWinPos = true;
+        return true;
+    }
     int value = 0;
     if (!ParseNonnegativeInt(token, value)) return false;
     if (key == L"special" && value <= 7) part.specialDay = value;
     else if (key == L"special_date" && (token == L"0" || (token.size() == 8 && ValidDateKey(value)))) part.specialDate = value;
     else if (key == L"hide_ms" && value <= 604800000) part.hideMs = value;
     else if (key == L"admin_zoom" && (value == 0 || (value >= 70 && value <= 200))) part.adminZoom = value;
+    else if (key == L"win_flip" && (value == 0 || value == 1)) { part.winFlip = (value != 0); part.hasWinPos = true; }
     else return false;
     return true;
 }
@@ -1003,6 +1064,10 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
         target.specialDate = target.specialDay ? part.specialDate : 0;
         target.hideMs = part.hideMs;
         target.adminZoom = part.adminZoom;
+        target.hasWinPos = part.hasWinPos;
+        target.winX = part.winX;
+        target.winY = part.winY;
+        target.winFlip = part.winFlip;
     }
     return true;
 }
@@ -1039,12 +1104,22 @@ bool Data_UpdateAccounts(const std::wstring &user, const std::wstring &pass,
 
 static bool ParseUtf8(const std::string &body)
 {
-    if (body.empty() || body.size() > static_cast<size_t>(INT_MAX) || body.find('\0') != std::string::npos) return false;
+    g_lastDataError.clear();
+    if (body.empty() || body.size() > static_cast<size_t>(INT_MAX) || body.find('\0') != std::string::npos) {
+        g_lastDataError = L"数据文件为空、过大或包含空字符";
+        return false;
+    }
     const int bytes = static_cast<int>(body.size());
     const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, NULL, 0);
-    if (chars <= 0) return false;
+    if (chars <= 0) {
+        g_lastDataError = L"数据文件编码无效（非合法 UTF-8/GBK）";
+        return false;
+    }
     std::wstring text(chars, L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, &text[0], chars) != chars) return false;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data(), bytes, &text[0], chars) != chars) {
+        g_lastDataError = L"数据文件编码转换失败";
+        return false;
+    }
     const auto lines = TextLines(text);
     std::map<std::wstring, std::pair<size_t, size_t> > spans;
     std::wstring active;
@@ -1052,12 +1127,21 @@ static bool ParseUtf8(const std::string &body)
         const std::wstring line = TrimW(lines[index]);
         if (line.empty() || line[0] == L'#') continue;
         if (line[0] != L'[') {
-            if (active.empty()) return false;
+            if (active.empty()) {
+                g_lastDataError = L"第 " + IntToW(static_cast<int>(index + 1)) + L" 行不在任何 [段] 内";
+                return false;
+            }
             continue;
         }
-        if (line.size() < 3 || line.back() != L']') return false;
+        if (line.size() < 3 || line.back() != L']') {
+            g_lastDataError = L"第 " + IntToW(static_cast<int>(index + 1)) + L" 行段标题格式错误";
+            return false;
+        }
         const std::wstring name = TrimW(line.substr(1, line.size() - 2));
-        if (!KnownSection(name) || spans.count(name)) return false;
+        if (!KnownSection(name) || spans.count(name)) {
+            g_lastDataError = L"第 " + IntToW(static_cast<int>(index + 1)) + L" 行存在未知或重复的段 [" + name + L"]";
+            return false;
+        }
         if (!active.empty()) spans[active].second = index;
         spans[name] = std::make_pair(index + 1, lines.size());
         active = name;
@@ -1067,13 +1151,17 @@ static bool ParseUtf8(const std::string &body)
     next.superPass = L"admin888";
     for (const wchar_t *name : kSectionReadOrder) {
         const auto found = spans.find(name);
-        if (found != spans.end() && !ReadSection(next, name, lines, found->second.first, found->second.second, true, NULL))
+        if (found != spans.end() &&
+            !ReadSection(next, name, lines, found->second.first, found->second.second, true, &g_lastDataError))
             return false;
     }
-    if (next.subjects.empty() && next.slots.empty() && next.teachers.empty() && next.students.empty() && next.roster.empty())
+    if (next.subjects.empty() && next.slots.empty() && next.teachers.empty() && next.students.empty() && next.roster.empty()) {
+        g_lastDataError = L"数据文件缺少有效内容段";
         return false;
+    }
     g_data = std::move(next);
     Data_Normalize();
+    g_lastDataError.clear();
     return true;
 }
 
@@ -1111,8 +1199,16 @@ static bool StoreReadExact(HANDLE file, char *buffer, size_t remaining)
 static bool ReadStoreFile(const std::wstring &path, std::string &out, DWORD access)
 {
     out.clear();
-    StoreHandle input(CreateFileW(path.c_str(), access, FILE_SHARE_READ, NULL,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    StoreHandle input;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        input.value = CreateFileW(path.c_str(), access, share, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (input.value != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        Sleep(15);
+    }
     LARGE_INTEGER size;
     if (input.value == INVALID_HANDLE_VALUE || !GetFileSizeEx(input.value, &size) ||
         size.QuadPart < 0 || size.QuadPart > kStoreLimit) return false;
@@ -1281,11 +1377,23 @@ struct StoreTemp {
         bool ok = GetFileSizeEx(file.value, &size) && (ULONGLONG)size.QuadPart == expected && FlushFileBuffers(file.value);
         return file.Close() && ok;
     }
-    bool Publish(const std::wstring &target, bool replace) {
-        if (!MoveFileExW(name.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
-            return false;
-        name.clear();
-        return true;
+    bool Publish(const std::wstring &target, bool replace, bool clearTargetReadOnly = false) {
+        if (clearTargetReadOnly && replace) {
+            DWORD attrs = GetFileAttributesW(target.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY))
+                SetFileAttributesW(target.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (MoveFileExW(name.c_str(), target.c_str(), flags)) {
+                name.clear();
+                return true;
+            }
+            DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+            Sleep(20);
+        }
+        return false;
     }
 };
 
@@ -1297,13 +1405,24 @@ static bool StageText(StoreTemp &temp, const std::wstring &target, const std::st
 static bool LockStoreWriter(const std::wstring &path, StoreHandle &lock)
 {
     std::wstring name = path + L".lock";
-    lock.value = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
-                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    if (lock.value != INVALID_HANDLE_VALUE) return true;
-    DWORD error = GetLastError();
-    if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return false;
-    lock.value = CreateFileW(name.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    return lock.value != INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        lock.value = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
+                                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (lock.value != INVALID_HANDLE_VALUE) return true;
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) {
+            lock.value = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, NULL, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            if (lock.value != INVALID_HANDLE_VALUE) return true;
+            lock.value = CreateFileW(name.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, NULL);
+            if (lock.value != INVALID_HANDLE_VALUE) return true;
+            error = GetLastError();
+        }
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) break;
+        Sleep(20);
+    }
+    return false;
 }
 
 static std::wstring g_verifiedPath;
@@ -1332,6 +1451,8 @@ static bool AdoptDiskImage(const std::wstring &path, std::string &raw, AppData &
     g_verifiedImage.swap(raw);
     g_dataFromFile = true;
     g_dataDirty = needsSave;
+    g_lastDataError.clear();
+    RecordLoadedStamp(path);
     Data_ResetDraws();
     return !needsSave || Data_Save();
 }
@@ -1342,49 +1463,107 @@ bool Data_Load()
     std::string raw;
     AppData decoded{};
     bool needsSave = false;
-    if (path.empty() || !ReadWholeFile(path, raw) || !DecodeStore(raw, decoded, needsSave)) return false;
+    if (path.empty()) {
+        g_lastDataError = L"数据文件路径无效";
+        return false;
+    }
+    if (!ReadWholeFile(path, raw)) {
+        g_lastDataError = L"无法读取数据文件（可能被独占占用或无读取权限）";
+        return false;
+    }
+    if (!DecodeStore(raw, decoded, needsSave)) return false;
     return AdoptDiskImage(path, raw, decoded, needsSave);
+}
+
+bool Data_ReloadIfChanged()
+{
+    if (g_dataPath.empty() || g_dataDirty || g_adminOpen) return false;
+    FILETIME mtime = {};
+    DWORD szLow = 0, szHigh = 0;
+    if (!QueryFileStamp(g_dataPath, mtime, szLow, szHigh)) return false;
+    if (g_hasLoadedStamp &&
+        CompareFileTime(&mtime, &g_loadedWriteTime) == 0 &&
+        szLow == g_loadedFileSizeLow && szHigh == g_loadedFileSizeHigh)
+        return false;
+    if (g_hasFailedStamp &&
+        CompareFileTime(&mtime, &g_failedWriteTime) == 0 &&
+        szLow == g_failedFileSizeLow && szHigh == g_failedFileSizeHigh)
+        return false;
+    if (Data_Load()) return true;
+    g_failedWriteTime = mtime;
+    g_failedFileSizeLow = szLow;
+    g_failedFileSizeHigh = szHigh;
+    g_hasFailedStamp = true;
+    return false;
 }
 
 static bool WriteActiveStore(bool createOnly)
 {
+    g_lastDataError.clear();
     const std::wstring path = StoreFullPath(g_dataPath);
     StoreHandle lock;
-    if (path.empty() || !LockStoreWriter(path, lock)) return false;
+    if (path.empty() || !LockStoreWriter(path, lock)) {
+        g_lastDataError = L"无法获取文件写入锁（目录不可写或被安全软件拦截）";
+        return false;
+    }
     DWORD attributes;
     StoreEntry entry = InspectStore(path, attributes);
-    if (entry == StoreEntry::Error) return false;
-    bool exists = entry == StoreEntry::File;
-    bool tracked = path == g_verifiedPath;
+    if (entry == StoreEntry::Error) {
+        g_lastDataError = L"数据文件路径异常（同名目录或无法访问）";
+        return false;
+    }
+    bool exists = (entry == StoreEntry::File);
+    bool tracked = (path == g_verifiedPath);
     std::string previous;
     if (exists) {
-        if (createOnly || (attributes & FILE_ATTRIBUTE_READONLY) ||
-            !ReadStoreFile(path, previous, GENERIC_READ | DELETE)) return false;
-        if (tracked) {
-            if (previous != g_verifiedImage) return false;
-        } else {
+        if (createOnly || (attributes & FILE_ATTRIBUTE_READONLY)) {
+            g_lastDataError = L"数据文件为只读属性或已存在";
+            return false;
+        }
+        if (!ReadStoreFile(path, previous, GENERIC_READ)) {
+            g_lastDataError = L"数据文件正被其他程序独占打开";
+            return false;
+        }
+        if (!tracked || previous != g_verifiedImage) {
             AppData checked{};
             bool needsSave = false;
-            if (!DecodeStore(previous, checked, needsSave)) return false;
+            if (!DecodeStore(previous, checked, needsSave)) {
+                g_lastDataError = L"磁盘上的原数据文件格式已损坏，已阻止覆盖以防数据丢失";
+                return false;
+            }
         }
-    } else if (tracked) return false;
+    }
 
     Data_Normalize();
     std::string next = SerializeUtf8();
-    if (next.empty() || next.size() > kStoreLimit - 3) return false;
+    if (next.empty() || next.size() > kStoreLimit - 3) {
+        g_lastDataError = L"数据序列化为空或超出大小上限";
+        return false;
+    }
     next.insert(0, "\xEF\xBB\xBF", 3);
     if (!exists || previous != next) {
         StoreTemp fresh;
-        if (!StageText(fresh, path, next)) return false;
+        if (!StageText(fresh, path, next)) {
+            g_lastDataError = L"无法在数据目录创建临时文件（请检查目录写权限）";
+            return false;
+        }
         if (exists) {
             std::wstring backupPath = path + L".bak";
             StoreTemp backup;
-            if (!StageText(backup, backupPath, previous) || !backup.Publish(backupPath, true)) return false;
+            if (!StageText(backup, backupPath, previous) || !backup.Publish(backupPath, true, true)) {
+                g_lastDataError = L"无法写入 .bak 备份文件（请检查备份文件是否被占用）";
+                return false;
+            }
         }
-        if (!fresh.Publish(path, exists)) return false;
+        if (!fresh.Publish(path, exists)) {
+            g_lastDataError = L"替换数据文件失败（可能被其他程序或安全软件占用）";
+            return false;
+        }
     }
     g_verifiedPath = path;
     g_verifiedImage.swap(next);
+    g_lastDataError.clear();
+    RecordLoadedStamp(path);
     return true;
 }
 
@@ -1587,7 +1766,9 @@ static bool StoreImageLayout(HANDLE file, LONGLONG &baseBytes, DWORD &snapshotBy
 static bool ReadStoreSnapshot(const std::wstring &module, std::string &image)
 {
     image.clear();
-    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
     LONGLONG baseBytes;
     DWORD length;
     if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, length)) return false;
@@ -1618,33 +1799,57 @@ static bool HashSiblingDeployment(HCRYPTHASH hash, HANDLE module)
     return true;
 }
 
+static std::wstring FallbackDeploymentHash(const std::wstring &path, DWORD volumeSerial, BYTE kind)
+{
+    unsigned long long h = 14695981039346656037ULL;
+    auto mix = [&](const void *ptr, size_t len) {
+        const unsigned char *p = (const unsigned char *)ptr;
+        for (size_t i = 0; i < len; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    };
+    mix(path.c_str(), path.size() * sizeof(wchar_t));
+    mix(&volumeSerial, sizeof(volumeSerial));
+    mix(&kind, sizeof(kind));
+    static const wchar_t digits[] = L"0123456789abcdef";
+    std::wstring id;
+    for (int shift = 60; shift >= 0; shift -= 4) id += digits[(h >> shift) & 15];
+    return id;
+}
+
 static bool DeploymentId(const std::wstring &module, bool sibling, const std::string &image, std::wstring &id)
 {
     std::wstring path = StorePathKey(module);
-    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
-    BY_HANDLE_FILE_INFORMATION info;
-    if (path.empty() || input.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(input.value, &info)) return false;
+    if (path.empty()) return false;
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    BY_HANDLE_FILE_INFORMATION info = {};
+    const bool hasFile = input.value != INVALID_HANDLE_VALUE && GetFileInformationByHandle(input.value, &info);
+    BYTE kind = sibling ? 2 : (image.empty() ? 0 : 1);
+
     HCRYPTPROV provider = 0;
     HCRYPTHASH hash = 0;
-    if (!CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return false;
-    BYTE kind = sibling ? 2 : (image.empty() ? 0 : 1);
-    BYTE digest[32];
-    DWORD size = sizeof(digest);
-    bool ok = CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
-              CryptHashData(hash, (const BYTE *)path.c_str(), (DWORD)((path.size() + 1) * sizeof(wchar_t)), 0) &&
-              CryptHashData(hash, (const BYTE *)&info.dwVolumeSerialNumber, sizeof(info.dwVolumeSerialNumber), 0) &&
-              CryptHashData(hash, &kind, sizeof(kind), 0) && (!sibling || HashSiblingDeployment(hash, input.value)) &&
-              (image.empty() || CryptHashData(hash, (const BYTE *)image.data(), (DWORD)image.size(), 0)) &&
-              CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
-    if (hash) CryptDestroyHash(hash);
-    CryptReleaseContext(provider, 0);
-    if (!ok) return false;
-    static const wchar_t digits[] = L"0123456789abcdef";
-    id.clear();
-    for (DWORD index = 0; index < size; ++index) {
-        id += digits[digest[index] >> 4];
-        id += digits[digest[index] & 15];
+    if (hasFile && CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+        BYTE digest[32];
+        DWORD size = sizeof(digest);
+        bool ok = CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) &&
+                  CryptHashData(hash, (const BYTE *)path.c_str(), (DWORD)((path.size() + 1) * sizeof(wchar_t)), 0) &&
+                  CryptHashData(hash, (const BYTE *)&info.dwVolumeSerialNumber, sizeof(info.dwVolumeSerialNumber), 0) &&
+                  CryptHashData(hash, &kind, sizeof(kind), 0) && (!sibling || HashSiblingDeployment(hash, input.value)) &&
+                  (image.empty() || CryptHashData(hash, (const BYTE *)image.data(), (DWORD)image.size(), 0)) &&
+                  CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
+        if (hash) CryptDestroyHash(hash);
+        CryptReleaseContext(provider, 0);
+        if (ok) {
+            static const wchar_t digits[] = L"0123456789abcdef";
+            id.clear();
+            for (DWORD index = 0; index < size; ++index) {
+                id += digits[digest[index] >> 4];
+                id += digits[digest[index] & 15];
+            }
+            return true;
+        }
     }
+    id = FallbackDeploymentHash(path, info.dwVolumeSerialNumber, kind);
     return true;
 }
 
@@ -1652,8 +1857,13 @@ static bool WritableCache(const std::wstring &module, bool sibling, const std::s
 {
     std::wstring profile(32768, L'\0');
     DWORD count = GetEnvironmentVariableW(L"LOCALAPPDATA", &profile[0], (DWORD)profile.size());
-    if (!count || count >= profile.size()) return false;
-    profile.resize(count);
+    if (count && count < profile.size()) {
+        profile.resize(count);
+    } else {
+        count = GetTempPathW((DWORD)profile.size(), &profile[0]);
+        if (!count || count >= profile.size()) return false;
+        profile.resize(count);
+    }
     if (!StoreAbsolutePath(profile)) return false;
     profile = StoreFullPath(profile);
     std::wstring id;
@@ -1668,46 +1878,84 @@ bool Data_Bootstrap(const std::wstring &directory)
     g_dataPath.clear();
     g_verifiedPath.clear();
     g_verifiedImage.clear();
+    g_lastDataError.clear();
+    g_hasLoadedStamp = false;
+    g_hasFailedStamp = false;
+
     const bool isolated = !directory.empty();
     std::wstring module, dir;
     if (isolated) {
         dir = StoreFullPath(directory);
-        if (dir.empty() || !EnsureStoreDirectory(dir)) return false;
+        if (dir.empty() || !EnsureStoreDirectory(dir)) {
+            g_lastDataError = L"无法创建或访问指定数据目录";
+            return false;
+        }
     } else {
         module = StoreModulePath();
         size_t slash = module.find_last_of(L"\\/");
-        if (slash == std::wstring::npos) return false;
+        if (slash == std::wstring::npos) {
+            g_lastDataError = L"无法获取程序所在目录";
+            return false;
+        }
         dir = module.substr(0, slash + 1);
     }
     const std::wstring filename = L"chouxuehao-data.txt";
     const std::wstring source = JoinPath(dir, filename);
     DWORD attributes;
     StoreEntry entry = InspectStore(source, attributes);
-    if (entry == StoreEntry::Error) return false;
-    bool sibling = entry == StoreEntry::File;
+    if (entry == StoreEntry::Error) {
+        g_lastDataError = L"数据文件路径不可访问或与同名文件夹冲突";
+        return false;
+    }
+    bool sibling = (entry == StoreEntry::File);
     bool local = (!sibling || !(attributes & FILE_ATTRIBUTE_READONLY)) && DirWritable(dir);
-    if (!local && isolated) return false;
+    if (!local && isolated) {
+        g_lastDataError = L"数据目录不可写或数据文件为只读";
+        return false;
+    }
     if (local && sibling) { g_dataPath = source; return Data_Load(); }
 
     std::string image;
     if (sibling) {
-        if (!ReadWholeFile(source, image)) return false;
-    } else if (!isolated && !ReadStoreSnapshot(module, image)) return false;
+        if (!ReadWholeFile(source, image)) {
+            g_lastDataError = L"无法读取同目录数据文件（可能被占用）";
+            return false;
+        }
+    } else if (!isolated && !ReadStoreSnapshot(module, image)) {
+        image.clear(); /* 读自身尾部快照失败时不阻塞启动，按无内嵌快照回退默认数据 */
+    }
     AppData decoded{};
     bool needsSave = false;
     if ((sibling || !image.empty()) && !DecodeStore(image, decoded, needsSave)) return false;
 
+    auto tryCache = [&](std::wstring &destOut) -> int {
+        std::wstring cache;
+        if (!WritableCache(module, sibling, image, cache)) return -1;
+        destOut = JoinPath(cache, filename);
+        DWORD cattrs;
+        StoreEntry cached = InspectStore(destOut, cattrs);
+        if (cached == StoreEntry::Error) return -1;
+        if (cached == StoreEntry::File) {
+            if (cattrs & FILE_ATTRIBUTE_READONLY) return -1;
+            g_dataPath = destOut;
+            return Data_Load() ? 1 : -1;
+        }
+        return 0;
+    };
+
     std::wstring destination = source;
     if (!local) {
-        std::wstring cache;
-        if (!WritableCache(module, sibling, image, cache)) return false;
-        destination = JoinPath(cache, filename);
-        StoreEntry cached = InspectStore(destination, attributes);
-        if (cached == StoreEntry::Error) return false;
-        if (cached == StoreEntry::File) {
-            if (attributes & FILE_ATTRIBUTE_READONLY) return false;
-            g_dataPath = destination;
-            return Data_Load();
+        int st = tryCache(destination);
+        if (st == 1) return true;
+        if (st < 0) {
+            if (sibling || !image.empty() || isolated) return false;
+            Data_SeedDefaults(decoded);
+            g_data = std::move(decoded);
+            g_dataPath = source;
+            g_dataFromFile = false;
+            g_dataDirty = true;
+            Data_ResetDraws();
+            return true;
         }
     }
     if (sibling) {
@@ -1722,7 +1970,24 @@ bool Data_Bootstrap(const std::wstring &directory)
     g_dataFromFile = false;
     g_dataDirty = true;
     Data_ResetDraws();
-    return SaveActiveStore(true);
+    if (SaveActiveStore(true)) return true;
+
+    /* 首次在程序目录写出失败时，自动降级到缓存目录或纯内存启动，不再直接闪退 */
+    if (!isolated && local) {
+        std::wstring cacheDest;
+        int st = tryCache(cacheDest);
+        if (st == 1) return true;
+        if (st == 0) {
+            g_dataPath = cacheDest;
+            if (SaveActiveStore(true)) return true;
+        }
+        if (image.empty()) {
+            g_dataPath = source;
+            g_dataDirty = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 /* =====================================================================

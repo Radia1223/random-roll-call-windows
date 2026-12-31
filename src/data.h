@@ -57,6 +57,12 @@ struct AppData {
     int  hideMs     = -1;           /* 面板停留毫秒；-1 = 数据文件里还没写过（用注册表/默认） */
     int  adminZoom  = 0;            /* 管理界面缩放百分比（70~200）；0 = 还没写过 */
 
+    /* 浮窗位置同步存入数据文件，避免 C 盘整盘还原后每天复位 */
+    bool hasWinPos  = false;
+    int  winX       = 0;
+    int  winY       = 0;
+    bool winFlip    = true;
+
     /* 使用偏好：这些科目上课时浮窗自动收起为边缘 ">" 把手，点击才展开；
        不在集合里的科目正常显示完整浮窗。存进 [prefs] 段。 */
     std::set<std::wstring> hiddenSubjects;
@@ -67,12 +73,14 @@ extern AppData      g_data;
 extern std::wstring g_dataPath;     /* 正在使用的数据文件全路径 */
 extern bool         g_dataFromFile; /* true=来自数据文件 false=来自内嵌快照 */
 extern bool         g_dataDirty;    /* 有未保存的改动 */
-extern bool         g_adminOpen;    /* 管理窗口是否打开（打开时浮窗暂停抢置顶） */
+extern bool         g_adminOpen;     /* 管理窗口是否打开（打开时浮窗暂停抢置顶） */
+extern std::wstring g_lastDataError; /* 最近一次数据加载/保存失败的具体原因 */
 
 /* ---------------- 初始化 / 存取 ---------------- */
 bool Data_Bootstrap(const std::wstring &directory = std::wstring()); /* 指定目录时只在该目录读写；失败时不得启动 */
-bool Data_Load();                   /* 从 g_dataPath 读 */
-bool Data_Save();                   /* 写 g_dataPath（先备份一份 .bak） */
+bool Data_Load();                    /* 从 g_dataPath 读 */
+bool Data_Save();                    /* 写 g_dataPath（先备份一份 .bak） */
+bool Data_ReloadIfChanged();         /* 检测到磁盘 TXT 被外部修改时自动热重载 */
 void Data_SeedDefaults(AppData &d); /* 填预置示例数据 */
 void Data_Normalize();              /* 补齐：科目去重、课表补空、权重清理 */
 

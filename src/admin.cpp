@@ -168,7 +168,10 @@ static void Feedback(const std::wstring &message, HWND tip = NULL)
 static bool SaveChanges(const std::wstring &success, HWND tip = NULL)
 {
     if (!Data_Save()) {
-        Feedback(L"未保存：写入数据文件失败。修改仍在内存中，请检查文件是否可写，再重试保存。", tip);
+        std::wstring msg = L"未保存：写入数据文件失败。";
+        if (!g_lastDataError.empty()) msg += L"原因：" + g_lastDataError;
+        else msg += L"修改仍在内存中，请检查文件是否可写，再重试保存。";
+        Feedback(msg, tip);
         return false;
     }
     Feedback(success + L" · " + NowText(), tip);
@@ -1202,7 +1205,11 @@ static void OnCommand(HWND w, int id, int code)
                 g_dataFromFile = true;
                 EnterLoginView();
                 SetText(hLoginMsg, L"数据已重新加载，请重新登录");
-            } else Feedback(L"重新加载失败，请检查数据文件。", hTip4);
+            } else {
+                std::wstring msg = L"重新加载失败：";
+                msg += g_lastDataError.empty() ? L"请检查数据文件格式或权限。" : g_lastDataError;
+                Feedback(msg, hTip4);
+            }
         }
         break;
     case IDC_EXPORT:   if (code == BN_CLICKED) ExportEmbedded(); break;
@@ -1227,7 +1234,8 @@ static void OnCommand(HWND w, int id, int code)
         if (code == BN_CLICKED) {
             bool on = (SendMessageW(hAutoRun, BM_GETCHECK, 0, 0) == BST_CHECKED);
             if (Data_AutoStartSet(on))
-                Status(on ? L"已设为开机自动启动" : L"已取消开机自动启动");
+                Status(on ? L"已设为开机自动启动（若 C 盘有还原，需在解除还原时配置一次）"
+                          : L"已取消开机自动启动");
             else {
                 SendMessageW(hAutoRun, BM_SETCHECK, Data_AutoStartIsOn() ? BST_CHECKED : BST_UNCHECKED, 0);
                 Status(L"设置开机启动失败（可能被安全软件拦截）");
