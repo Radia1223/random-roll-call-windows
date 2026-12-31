@@ -69,7 +69,7 @@ using namespace Gdiplus;
 /* 球贴屏幕上缘时多框整体下移避让，预留 96 逻辑像素防止第 4 张卡片底部被裁 */
 #define L_PANEL_PAD  96
 #define MAX_STACK_CARDS 4
-#define STACK_ANIM_MS  180
+#define STACK_ANIM_MS  220
 #define L_W        (L_BALL_PAD * 2 + L_BALL + L_GAP + L_PANEL_W)
 #define L_H        (L_TOP_H + L_STRIP_H)              /* 球 + 状态条的实际占用高度 */
 #define L_HWIN     (L_H + L_PANEL_PAD)                /* 窗口高度（含面板避让余量） */
@@ -120,7 +120,15 @@ struct ResultCard {
 };
 static std::vector<ResultCard> g_cards;
 static DWORD        g_stackAnimStart  = 0;
+static bool         g_hasStackBottom  = false;  /* 多框底部基线锚定，关闭任意中/上框时上方卡片顺势下落补位 */
+static float        g_stackBottomY    = 0.0f;
 static int          g_pressCloseCard  = -1;
+
+static inline DWORD NonZeroTick()
+{
+    DWORD t = GetTickCount();
+    return t ? t : 1;
+}
 static int          g_pressWrongCard  = -1;
 static int          g_pressBatchWrong = -1;
 
@@ -441,13 +449,40 @@ static void PanelFullRect(float &x, float &y, float &w, float &h)
 }
 
 /* 根据当前同时显示的卡片数量 n(1..4) 计算单张卡片目标尺寸、间距与底部锚定坐标。
-   总高度始终 <= 196 逻辑像素，严格停在状态条（Y=206）上方，且贴顶避让时 <= L_HWIN(332) 不裁切。 */
+   总高度始终 <= 196 逻辑像素（2 框 133、3 框 170、4 框 196），严格停在状态条（Y=206）上方；
+   关闭或自动收起任意卡片时底部基线保持锚定，上方所有卡片严格向下滑落补齐空位。 */
 static void StackMetrics(int n, float &cardW, float &cardH, float &gap)
 {
     if (n <= 1)      { cardW = S((float)L_PANEL_W); cardH = S((float)L_PANEL_H); gap = 0.0f; }
-    else if (n == 2) { cardW = S(206.0f);           cardH = S(74.0f);            gap = S(5.0f); }
-    else if (n == 3) { cardW = S(206.0f);           cardH = S(60.0f);            gap = S(4.0f); }
+    else if (n == 2) { cardW = S(206.0f);           cardH = S(64.0f);            gap = S(5.0f); }
+    else if (n == 3) { cardW = S(206.0f);           cardH = S(54.0f);            gap = S(4.0f); }
     else             { cardW = S(206.0f);           cardH = S(46.0f);            gap = S(4.0f); }
+}
+
+static float ComputeStackBottomY(int count)
+{
+    if (count < 1) count = 1;
+    float fullW, cardH, gap;
+    StackMetrics(count, fullW, cardH, gap);
+    const float totalH = cardH * (float)count + gap * (float)(count - 1);
+
+    const RECT work = WorkAreaAt(BallScreenPoint());
+    const float topLim = (float)(work.top - g_winY) + S(4.0f);
+    const float workBotLim = (float)(work.bottom - g_winY) - S(4.0f);
+    const float winBotLim  = (float)g_H - S(4.0f);
+    const float botLim = (workBotLim < winBotLim) ? workBotLim : winBotLim;
+
+    float bottom = g_hasStackBottom ? g_stackBottomY : S((float)(L_TOP_H - 6));
+    if (bottom - totalH < topLim) bottom = topLim + totalH;
+    if (bottom > botLim) bottom = botLim;
+    if (bottom - totalH < topLim) bottom = topLim + totalH;
+    return bottom;
+}
+
+static void SyncStackBottomAnchor(int count)
+{
+    g_stackBottomY   = ComputeStackBottomY(count);
+    g_hasStackBottom = true;
 }
 
 static void CardTargetRect(int index, int count, float &ax, float &y, float &rw, float &h)
@@ -458,7 +493,7 @@ static void CardTargetRect(int index, int count, float &ax, float &y, float &rw,
 
     float fullW, cardH, gap;
     StackMetrics(count, fullW, cardH, gap);
-    float totalH = cardH * (float)count + gap * (float)(count - 1);
+    const float totalH = cardH * (float)count + gap * (float)(count - 1);
 
     float pe = (float)easeOut(g_progress);
     if (pe > 1.0f) pe = 1.0f;
@@ -468,13 +503,9 @@ static void CardTargetRect(int index, int count, float &ax, float &y, float &rw,
     float anchorX = g_flip ? (sx + sw - fullW) : sx;
     ax = g_flip ? (anchorX + fullW - rw) : anchorX;
 
-    /* 默认底边对齐 L_TOP_H - 6（状态条上方），旧框向上叠放；球贴屏幕上缘时整体向下避让 */
-    float stackTopY = S((float)(L_TOP_H - 6)) - totalH;
-    const RECT work = WorkAreaAt(BallScreenPoint());
-    float topLim = (float)(work.top - g_winY) + S(4.0f);
-    float botLim = (float)(work.bottom - g_winY) - S(4.0f) - totalH;
-    if (stackTopY < topLim) stackTopY = topLim;
-    if (botLim > topLim && stackTopY > botLim) stackTopY = botLim;
+    /* 始终以底部基线为锚向上堆叠，确保删去任意卡片时上方卡片全部向下补齐空位 */
+    const float stackBottomY = ComputeStackBottomY(count);
+    const float stackTopY    = stackBottomY - totalH;
 
     y = stackTopY + (float)index * (cardH + gap);
     h = cardH;
@@ -684,13 +715,13 @@ static void CardWrongBtnRect(int count, float cx, float cy, float cw, float ch,
     } else if (count == 2) {
         x = cx + cw * 0.05f;
         w = cw * 0.90f;
-        h = S(18.0f);
+        h = S(17.5f);
         y = cy + ch - h - S(3.5f);
     } else {
         /* 3~4 张紧凑卡：右侧横向药丸按钮，给左侧学号+姓名留足宽度 */
-        w = (count == 3) ? S(58.0f) : S(48.0f);
-        h = (count == 3) ? S(24.0f) : S(21.0f);
-        float topOff = (count == 3) ? S(17.0f) : S(15.0f);
+        w = (count == 3) ? S(56.0f) : S(48.0f);
+        h = (count == 3) ? S(23.0f) : S(20.0f);
+        float topOff = (count == 3) ? S(16.5f) : S(15.0f);
         float rowH   = ch - topOff - S(3.0f);
         if (h > rowH) h = rowH;
         x = cx + cw - w - S(6.0f);
@@ -948,13 +979,13 @@ static void DrawStackCard(Graphics &g, int index, int count, const ResultCard &c
     /* ---------- 样式 B：2 张紧凑卡（3 行纵向布局） ---------- */
     if (count == 2) {
         g.DrawString(capText, -1, g_fontDualTiny,
-                     RectF(ax + S(16.0f), y + S(2.5f), rw - S(36.0f), S(14.0f)), &sf, &capB);
+                     RectF(ax + S(16.0f), y + S(2.0f), rw - S(36.0f), S(13.5f)), &sf, &capB);
         if (card.sid > 0 && !card.drawing) {
             std::wstring nm = StudentName(card.sid);
             std::wstring line = nm.empty() ? IntToW(card.sid) : (IntToW(card.sid) + L"  " + nm);
             SolidBrush nb(isNewest ? Color(255, 255, 255, 255) : Color(235, 220, 232, 255));
             g.DrawString(line.c_str(), -1, nm.empty() ? g_fontDualNum : g_fontDualName,
-                         RectF(ax + S(8.0f), y + S(18.0f), rw - S(16.0f), S(30.0f)), &sf, &nb);
+                         RectF(ax + S(8.0f), y + S(16.0f), rw - S(16.0f), S(25.0f)), &sf, &nb);
 
             if (!g_lotteryAnim && card.dateKey == g_curDate) {
                 float wx, wy, ww, wh;
@@ -2162,6 +2193,7 @@ static bool RefreshCollapse()
         g_cards.clear();
         g_batchResults.clear();
         g_stackAnimStart  = 0;
+        g_hasStackBottom  = false;
         g_pressCloseCard  = -1;
         g_pressWrongCard  = -1;
         g_pressBatchWrong = -1;
@@ -2230,6 +2262,7 @@ static void ClosePanel()
     g_cards.clear();
     g_batchResults.clear();
     g_stackAnimStart  = 0;
+    g_hasStackBottom  = false;
     g_pressCloseCard  = -1;
     g_pressWrongCard  = -1;
     g_pressBatchWrong = -1;
@@ -2244,13 +2277,16 @@ static void RemoveCardAt(int index)
         ClosePanel();
         return;
     }
+    /* 先锁住当前卡片视觉坐标与底部基线，移除目标卡片后，上方卡片将向下平滑滑落补齐空位 */
+    SyncStackBottomAnchor((int)g_cards.size());
     SnapshotCardRects();
     g_cards.erase(g_cards.begin() + index);
+    SyncStackBottomAnchor((int)g_cards.size());
     if (wasDrawing) g_drawing = false;
     g_pressCloseCard  = -1;
     g_pressWrongCard  = -1;
     g_pressBatchWrong = -1;
-    g_stackAnimStart  = GetTickCount();
+    g_stackAnimStart  = NonZeroTick();
 }
 
 static void StartDraw()
@@ -2282,10 +2318,12 @@ static void StartDraw()
     card.animX0 = card.animY0 = card.animW0 = card.animH0 = 0.0f;
 
     if (hasStackable) {
+        SyncStackBottomAnchor((int)g_cards.size());
         SnapshotCardRects();
         if ((int)g_cards.size() >= MAX_STACK_CARDS) {
             g_cards.erase(g_cards.begin()); /* 已满 4 张时自动淘汰最旧那张（仍在历史速览中保留） */
         }
+        SyncStackBottomAnchor((int)g_cards.size() + 1);
         /* 新卡从底部位置平滑展开 */
         float tx, ty, tw, th;
         CardTargetRect((int)g_cards.size(), (int)g_cards.size() + 1, tx, ty, tw, th);
@@ -2295,10 +2333,12 @@ static void StartDraw()
         card.animW0 = tw;
         card.animH0 = S(18.0f);
         g_cards.push_back(card);
-        g_stackAnimStart = GetTickCount();
+        g_stackAnimStart = NonZeroTick();
     } else {
+        g_hasStackBottom = false;
         g_cards.clear();
         g_cards.push_back(card);
+        SyncStackBottomAnchor(1);
         g_stackAnimStart = 0;
     }
 
@@ -2393,8 +2433,8 @@ static void KeepOnTop()
     if (g_adminOpen) return;
     /* 输入框或历史速览窗口开着时不要抢置顶 */
     if (g_timeDlg || g_histDlg) return;
-    /* 面板滑动中不重排 z-order：SetWindowPos 会触发一次 DWM 重合成，动画里就是一次卡顿 */
-    if (g_animDur > 0) return;
+    /* 面板滑动或卡片补位动画中不重排 z-order：SetWindowPos 会触发一次 DWM 重合成，动画里就是一次卡顿 */
+    if (g_animDur > 0 || g_stackAnimStart != 0) return;
 
     DWORD now = GetTickCount();
     if (now - g_lastTop < TOPMOST_MS) return;
@@ -2485,6 +2525,7 @@ static void OnFrame()
             }
         }
         if (anyExpired) {
+            SyncStackBottomAnchor((int)g_cards.size());
             SnapshotCardRects();
             for (size_t i = 0; i < g_cards.size(); ) {
                 if (!g_cards[i].drawing && (nowTick - g_cards[i].finishTime >= g_hideMs)) {
@@ -2499,7 +2540,8 @@ static void OnFrame()
             if (g_cards.empty()) {
                 ClosePanel();
             } else {
-                g_stackAnimStart = nowTick;
+                SyncStackBottomAnchor((int)g_cards.size());
+                g_stackAnimStart = NonZeroTick();
             }
             changed = true;
         }
@@ -3214,6 +3256,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetCursorPos(&p);
             g_winX = g_dragBallStart.x + (p.x - g_ptDown.x) - S(BallCX());
             g_winY = g_dragBallStart.y + (p.y - g_ptDown.y) - S(BallCY());
+            g_hasStackBottom = false;
+            g_stackAnimStart = 0;
             UpdateFlip();
             Render();
         }
@@ -3335,6 +3379,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         if (g_hwnd == hwnd && (msg == WM_DISPLAYCHANGE || wParam == SPI_SETWORKAREA)) {
+            g_hasStackBottom = false;
+            g_stackAnimStart = 0;
             UpdateFlip();
             Render();
         }
