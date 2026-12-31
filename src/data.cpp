@@ -79,6 +79,7 @@ static std::mt19937 MakeDrawRng()
 
 static std::mt19937 g_rng = MakeDrawRng();
 static std::map<std::wstring, std::set<int> > g_drawnBySubject;
+static std::set<int> g_drawnLottery;
 static int g_drawDateKey = 0;
 
 /* 前置声明：这两个在后面才定义，但 Data_UpdateSection 要用到 */
@@ -302,6 +303,12 @@ double StudentProb(const std::wstring &subject, int sid)
 void Data_ResetDraws()
 {
     g_drawnBySubject.clear();
+    g_drawnLottery.clear();
+}
+
+void Data_ResetLotteryDraws()
+{
+    g_drawnLottery.clear();
 }
 
 void Data_RefreshDrawDate(int localDateKey)
@@ -359,6 +366,118 @@ void Data_BumpWrong(const std::wstring &subject, int sid)
     const auto history = g_drawnBySubject.find(subject);
     if (history != g_drawnBySubject.end()) history->second.erase(sid);
     g_dataDirty = true;
+}
+
+double LotteryWeight(int sid)
+{
+    std::map<int, double>::const_iterator it = g_data.lotteryWeights.find(sid);
+    if (it == g_data.lotteryWeights.end()) return 1.0;
+    double w = it->second;
+    return (w < 0.0) ? 0.0 : w;
+}
+
+double LotteryTotalWeight()
+{
+    const std::vector<int> pool = Data_DrawPool();
+    double total = 0.0;
+    for (size_t i = 0; i < pool.size(); ++i) total += LotteryWeight(pool[i]);
+    return total;
+}
+
+double LotteryProb(int sid)
+{
+    double total = LotteryTotalWeight();
+    if (total <= 0.0) return 0.0;
+    return LotteryWeight(sid) / total;
+}
+
+int DrawLotteryStudent(std::set<int> *drawn)
+{
+    if (drawn == NULL) {
+        SYSTEMTIME localTime;
+        GetLocalTime(&localTime);
+        Data_RefreshDrawDate(Data_LocalDateKey(localTime));
+        drawn = &g_drawnLottery;
+    }
+
+    const std::vector<int> pool = Data_DrawPool();
+    std::vector<int> candidates;
+    std::vector<double> weights;
+    candidates.reserve(pool.size());
+    weights.reserve(pool.size());
+    const auto collect = [&](bool newRound) {
+        for (int sid : pool) {
+            if (sid <= 0 || (!newRound && drawn->count(sid))) continue;
+            const double weight = LotteryWeight(sid);
+            if (weight > 0.0) {
+                candidates.push_back(sid);
+                weights.push_back(weight);
+            }
+        }
+    };
+
+    collect(false);
+    if (candidates.empty()) {
+        if (drawn->empty()) return 0;
+        collect(true);
+        if (candidates.empty()) return 0;
+        drawn->clear();
+    }
+
+    std::discrete_distribution<size_t> pick(weights.begin(), weights.end());
+    const int selected = candidates[pick(g_rng)];
+    drawn->insert(selected);
+    return selected;
+}
+
+std::vector<int> DrawStudentsBatch(const std::wstring &subject, int count, bool lottery)
+{
+    std::vector<int> results;
+    if (count <= 0) return results;
+    SYSTEMTIME localTime;
+    GetLocalTime(&localTime);
+    Data_RefreshDrawDate(Data_LocalDateKey(localTime));
+
+    std::set<int> &drawn = lottery ? g_drawnLottery : g_drawnBySubject[subject];
+    const std::vector<int> pool = Data_DrawPool();
+    std::set<int> batchSeen;
+    results.reserve((size_t)count);
+
+    for (int step = 0; step < count; ++step) {
+        std::vector<int> candidates;
+        std::vector<double> weights;
+        candidates.reserve(pool.size());
+        weights.reserve(pool.size());
+
+        const auto collect = [&](bool newRound) {
+            candidates.clear();
+            weights.clear();
+            for (int sid : pool) {
+                if (sid <= 0 || batchSeen.count(sid)) continue;
+                if (!newRound && drawn.count(sid)) continue;
+                const double w = lottery ? LotteryWeight(sid) : SubjectWeight(subject, sid);
+                if (w > 0.0) {
+                    candidates.push_back(sid);
+                    weights.push_back(w);
+                }
+            }
+        };
+
+        collect(false);
+        if (candidates.empty()) {
+            collect(true);
+            if (candidates.empty()) break;
+            /* 当前轮已抽完：开启新一轮，同时保留本批已抽中者在已抽集合中 */
+            drawn = batchSeen;
+        }
+
+        std::discrete_distribution<size_t> pick(weights.begin(), weights.end());
+        const int selected = candidates[pick(g_rng)];
+        drawn.insert(selected);
+        batchSeen.insert(selected);
+        results.push_back(selected);
+    }
+    return results;
 }
 
 std::wstring StudentName(int sid)
@@ -424,8 +543,11 @@ std::wstring SubjectByClock(int *periodOut)
     int wd = st.wDayOfWeek == 0 ? 7 : st.wDayOfWeek;
     if (g_data.specialDay >= 1 && g_data.specialDay <= 7 && g_data.specialDate == today)
         wd = g_data.specialDay;
-    else if (g_data.specialDay != 0 || g_data.specialDate != 0)
-        Data_SetSpecialDay(0);
+    else if (g_data.specialDay != 0 || g_data.specialDate != 0) {
+        /* 调课跨天自动失效：直接清零内存状态，不置 g_dataDirty，避免锁死 TXT 热重载 */
+        g_data.specialDay = 0;
+        g_data.specialDate = 0;
+    }
     int nowMin = st.wHour * 60 + st.wMinute;
 
     std::map<int, std::map<int, std::wstring> >::iterator dt = g_data.timetable.find(wd);
@@ -465,6 +587,8 @@ void Data_SeedDefaults(AppData &d)
 {
     d.superUser = L"admin";
     d.superPass = L"admin888";
+    d.lotteryUser = L"lottery";
+    d.lotteryPass = L"LOTTERYmanagement";
 
     /* 抽签基数：不预置任何名单，完全以数据文件里的 [students] 为准
        （名单为空时点球会提示「名单为空」，由用户自行导入） */
@@ -521,6 +645,7 @@ void Data_SeedDefaults(AppData &d)
             d.timetable[wd][p] = kTT[wd-1][p-1];
 
     d.weights.clear();
+    d.lotteryWeights.clear();
     d.roster.clear();
     d.lockedSubject.clear();
     d.lastSubject = L"通用";
@@ -593,8 +718,17 @@ void Data_Normalize()
     }
     g_data.weights.swap(clean);
 
+    std::map<int, double> cleanLottery;
+    for (std::map<int, double>::iterator it = g_data.lotteryWeights.begin();
+         it != g_data.lotteryWeights.end(); ++it) {
+        if (it->first > 0) cleanLottery[it->first] = it->second < 0.0 ? 0.0 : it->second;
+    }
+    g_data.lotteryWeights.swap(cleanLottery);
+
     if (g_data.superUser.empty()) g_data.superUser = L"admin";
     if (g_data.superPass.empty()) g_data.superPass = L"admin888";
+    if (g_data.lotteryUser.empty()) g_data.lotteryUser = L"lottery";
+    if (g_data.lotteryPass.empty()) g_data.lotteryPass = L"LOTTERYmanagement";
 }
 
 /* =====================================================================
@@ -651,6 +785,9 @@ static std::wstring SerializeText()
 
     out += L"[super]\n";
     out += g_data.superUser + L" " + g_data.superPass + L"\n\n";
+
+    out += L"[lottery_admin]\n";
+    out += g_data.lotteryUser + L" " + g_data.lotteryPass + L"\n\n";
 
     out += L"[students]\n";
     out += L"# 参与抽签的学号，每人基点 1.0；权重是在这个基点上乘倍数\n";
@@ -713,6 +850,14 @@ static std::wstring SerializeText()
         for (std::map<int, double>::iterator jt = it->second.begin(); jt != it->second.end(); ++jt) {
             out += it->first + L" " + IntToW(jt->first) + L" " + WeightText(jt->second) + L"\n";
         }
+    }
+    out += L"\n";
+
+    out += L"[lottery_weights]\n";
+    out += L"# 抽奖模式独立权重：学号 权重（默认 1=均等，2=两倍概率，0=不参与抽奖）\n";
+    for (std::map<int, double>::iterator it = g_data.lotteryWeights.begin();
+         it != g_data.lotteryWeights.end(); ++it) {
+        out += IntToW(it->first) + L" " + WeightText(it->second) + L"\n";
     }
     out += L"\n";
 
@@ -785,8 +930,8 @@ std::wstring Data_SectionBody(const std::wstring &section)
 }
 
 static const wchar_t *const kSectionReadOrder[] = {
-    L"super", L"students", L"subjects", L"teachers", L"slots", L"timetable",
-    L"weights", L"roster", L"state", L"prefs"
+    L"super", L"lottery_admin", L"students", L"subjects", L"teachers", L"slots", L"timetable",
+    L"weights", L"lottery_weights", L"roster", L"state", L"prefs"
 };
 
 static bool KnownSection(const std::wstring &section)
@@ -985,10 +1130,20 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
         if (section == L"super") {
             if (hasSuper || fields.size() != 2 || !LeadingWord(fields[0]) || !ConfigWord(fields[1]))
                 return bad(L"需要一行管理员账号和密码，字段内不能含空白");
+            if (fields[0] == target.lotteryUser) return bad(L"管理员账号与抽奖管理员账号重复");
             for (const Teacher &teacher : target.teachers)
                 if (teacher.user == fields[0]) return bad(L"管理员账号与老师账号重复");
             part.superUser = fields[0];
             part.superPass = fields[1];
+            hasSuper = true;
+        } else if (section == L"lottery_admin") {
+            if (hasSuper || fields.size() != 2 || !LeadingWord(fields[0]) || !ConfigWord(fields[1]))
+                return bad(L"需要一行抽奖管理员账号和密码，字段内不能含空白");
+            if (fields[0] == target.superUser) return bad(L"抽奖管理员账号与超级管理员账号重复");
+            for (const Teacher &teacher : target.teachers)
+                if (teacher.user == fields[0]) return bad(L"抽奖管理员账号与老师账号重复");
+            part.lotteryUser = fields[0];
+            part.lotteryPass = fields[1];
             hasSuper = true;
         } else if (section == L"students") {
             for (const std::wstring &field : fields) {
@@ -1008,7 +1163,8 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
         } else if (section == L"teachers") {
             Teacher teacher;
             if (!ReadTeacherRow(fields, legacy, teacher)) return bad(L"格式：账号 密码 姓名 科目；可空项写 -，多个科目用逗号分隔");
-            if (teacher.user == target.superUser || !names.insert(teacher.user).second) return bad(L"账号重复（包括管理员账号）");
+            if (teacher.user == target.superUser || teacher.user == target.lotteryUser || !names.insert(teacher.user).second)
+                return bad(L"账号重复（包括管理员与抽奖管理员账号）");
             part.teachers.push_back(std::move(teacher));
         } else if (section == L"slots") {
             TimeSlot slot;
@@ -1039,6 +1195,12 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
             if (fields.size() != 3 || !SubjectWord(fields[0]) || !ParseNonnegativeInt(fields[1], sid) ||
                 sid == 0 || !Data_ParseWeight(fields[2], weight)) return bad(L"格式：科目 正整数学号 权重（0 到 100 的有限数值）");
             if (!part.weights[fields[0]].emplace(sid, weight).second) return bad(L"同一科目、学号的权重重复");
+        } else if (section == L"lottery_weights") {
+            int sid = 0;
+            double weight = 0.0;
+            if (fields.size() != 2 || !ParseNonnegativeInt(fields[0], sid) ||
+                sid == 0 || !Data_ParseWeight(fields[1], weight)) return bad(L"格式：正整数学号 权重（0 到 100 的有限数值）");
+            if (!part.lotteryWeights.emplace(sid, weight).second) return bad(L"同一学号的抽奖权重重复");
         } else if (section == L"state") {
             if (fields.size() != 2) return bad(L"每行需要一个设置名和一个值");
             const std::wstring key = fields[0] == L"special_day" ? L"special" : fields[0];
@@ -1050,12 +1212,17 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
         if (!hasSuper) return SectionError(error, section, first + 1, L"管理员账号和密码不能为空");
         target.superUser.swap(part.superUser);
         target.superPass.swap(part.superPass);
+    } else if (section == L"lottery_admin") {
+        if (!hasSuper) return SectionError(error, section, first + 1, L"抽奖管理员账号和密码不能为空");
+        target.lotteryUser.swap(part.lotteryUser);
+        target.lotteryPass.swap(part.lotteryPass);
     } else if (section == L"students") target.students.swap(part.students);
     else if (section == L"subjects") target.subjects.swap(part.subjects);
     else if (section == L"teachers") target.teachers.swap(part.teachers);
     else if (section == L"slots") ReplaceSlots(target, part.slots, numbers);
     else if (section == L"timetable") target.timetable.swap(part.timetable);
     else if (section == L"weights") target.weights.swap(part.weights);
+    else if (section == L"lottery_weights") target.lotteryWeights.swap(part.lotteryWeights);
     else if (section == L"roster") target.roster.swap(part.roster);
     else if (section == L"prefs") target.hiddenSubjects.swap(part.hiddenSubjects);
     else if (section == L"state") {
@@ -1089,9 +1256,13 @@ bool Data_UpdateAccounts(const std::wstring &user, const std::wstring &pass,
     if (error) error->clear();
     if (!LeadingWord(user) || !ConfigWord(pass))
         return SectionError(error, L"super", 1, L"账号和密码不能为空或含空白，账号不能以 # 或 [ 开头");
+    if (user == g_data.lotteryUser)
+        return SectionError(error, L"super", 1, L"超级管理员账号不能与抽奖管理员账号相同");
     AppData accounts;
     accounts.superUser = user;
     accounts.superPass = pass;
+    accounts.lotteryUser = g_data.lotteryUser;
+    accounts.lotteryPass = g_data.lotteryPass;
     const auto lines = TextLines(teachers);
     if (!ReadSection(accounts, L"teachers", lines, 0, lines.size(), false, error)) return false;
     g_data.superUser.swap(accounts.superUser);
@@ -1149,6 +1320,8 @@ static bool ParseUtf8(const std::string &body)
     AppData next;
     next.superUser = L"admin";
     next.superPass = L"admin888";
+    next.lotteryUser = L"lottery";
+    next.lotteryPass = L"LOTTERYmanagement";
     for (const wchar_t *name : kSectionReadOrder) {
         const auto found = spans.find(name);
         if (found != spans.end() &&
@@ -2042,7 +2215,9 @@ bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err)
     const std::wstring targetKey = StorePathKey(destination);
     if (selfKey.empty() || targetKey.empty()) { err = L"无法确定导出路径"; return false; }
     if (selfKey == targetKey) { err = L"不能覆盖正在运行的程序"; return false; }
-    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
+    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
     LONGLONG baseBytes;
     DWORD oldLength;
     if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, oldLength) || !StoreSeek(input.value, 0)) {

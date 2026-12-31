@@ -20,6 +20,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <time.h>
@@ -56,20 +57,19 @@ using namespace Gdiplus;
    2) 尺寸（逻辑像素，运行时按 DPI 缩放）
       L_TOP_H 是「球 + 面板」区域的高度，下面再挂一条常驻的科目状态条。
    --------------------------------------------------------------------- */
-#define L_BALL      72
-#define L_PANEL_W  240
-#define L_PANEL_H  134
-#define L_GAP        4      /* 球与面板之间的间隙（越小越贴近） */
-#define L_TOP_H    148
-#define L_STRIP_H   32
+#define L_BALL       72
+#define L_PANEL_W   240
+#define L_PANEL_H   134
+#define L_GAP         4     /* 球与面板之间的间隙（越小越贴近） */
+/* 顶部预留 204 逻辑像素（透明区可鼠标穿透），使 1~4 张结果卡片向上叠放时全部位于状态条上方，互不遮挡 */
+#define L_TOP_H     204
+#define L_STRIP_H    32
 /* 球两侧的对称余量：状态条以球心为轴展开，不会被窗口边缘单侧推偏 */
-#define L_BALL_PAD  36
-/* 球贴上缘时面板需要整体下移，窗口要多留这段高度（透明区），否则面板底部被裁（兼顾双框模式） */
-#define L_PANEL_PAD     64
-#define L_PANEL_W_DUAL 204
-#define L_PANEL_H_DUAL  82
-#define L_DUAL_GAP       6
-#define DUAL_ANIM_MS   180
+#define L_BALL_PAD   36
+/* 球贴屏幕上缘时多框整体下移避让，预留 96 逻辑像素防止第 4 张卡片底部被裁 */
+#define L_PANEL_PAD  96
+#define MAX_STACK_CARDS 4
+#define STACK_ANIM_MS  180
 #define L_W        (L_BALL_PAD * 2 + L_BALL + L_GAP + L_PANEL_W)
 #define L_H        (L_TOP_H + L_STRIP_H)              /* 球 + 状态条的实际占用高度 */
 #define L_HWIN     (L_H + L_PANEL_PAD)                /* 窗口高度（含面板避让余量） */
@@ -89,16 +89,61 @@ static float       g_scale  = 1.0f;
 static double      g_progress = 0.0;      /* 0=收起 1=展开 */
 static int         g_target   = 0;
 static bool        g_drawing  = false;
-static int         g_result   = -1;
+static int         g_result   = -1;       /* 最新一次抽中结果（抽奖动画兼容使用） */
 static std::wstring g_resultSubject, g_resultCaption;
 static int          g_resultDate = 0;
-/* 双框模式：上次结果未自动收起时再点抽人，旧框上移且双框缩小同时显示 */
-static int          g_prevResult     = -1;
-static std::wstring g_prevSubject, g_prevCaption;
-static int          g_prevDate       = 0;
-static bool         g_dualPanel      = false;
-static DWORD        g_dualAnimStart  = 0;
-static bool         g_pressPrevWrong = false, g_pressPrevClose = false;
+
+/* 连抽 N 人模式（1=单抽默认，2..10=一次连抽 N 人） */
+static int          g_drawCount      = 1;
+struct BatchItem {
+    int  sid;
+    bool wrongBumped;
+    int  historyId;
+};
+static std::vector<BatchItem> g_batchResults;   /* 抽奖大窗多人展示用 */
+
+/* 多框结果栈：未自动收起时继续点球抽人，旧框平滑上移并自动缩小，
+   最多同时叠放 MAX_STACK_CARDS(4) 张；每张卡片拥有完全独立的 finishTime 倒计时。 */
+struct ResultCard {
+    int          sid;           /* -1=抽取中，0=无可抽，>0=学号 */
+    std::wstring subject;
+    std::wstring caption;
+    int          dateKey;
+    bool         drawing;
+    DWORD        finishTime;    /* 独立自动收起计时起点（抽完时写入） */
+    bool         wrongBumped;
+    int          historyId;
+    std::vector<BatchItem> batchItems; /* size>=2 时为连抽多人卡片 */
+    /* 卡片布局平滑过渡用（逻辑->物理像素快照） */
+    bool         hasAnimFrom;
+    float        animX0, animY0, animW0, animH0;
+};
+static std::vector<ResultCard> g_cards;
+static DWORD        g_stackAnimStart  = 0;
+static int          g_pressCloseCard  = -1;
+static int          g_pressWrongCard  = -1;
+static int          g_pressBatchWrong = -1;
+
+/* 点名历史速览（内存保留最近 60 条，最新在前） */
+struct DrawRecord {
+    int          id;
+    int          sid;
+    std::wstring subject;
+    std::wstring periodLabel;
+    std::wstring timeText;
+    int          dateKey;
+    bool         isLottery;
+    bool         wrongBumped;
+};
+static std::vector<DrawRecord> g_history;
+static int          g_nextHistoryId  = 1;
+static HWND         g_histDlg        = NULL;
+static HWND         g_histLv         = NULL;
+static HWND         g_histBumpBtn    = NULL;
+static HWND         g_histClearBtn   = NULL;
+static HWND         g_histStatus     = NULL;
+static HFONT        g_histFont       = NULL;
+static void         RefreshHistoryList();
 static float       g_spin      = 0.0f;
 static DWORD       g_drawStart = 0;   /* 本次抽取开始时刻 */
 static DWORD       g_resultTime= 0;   /* 结果显示时刻，用于自动收起 */
@@ -139,11 +184,21 @@ static int         g_collapseDate    = 0;
 static bool        g_manualCollapsed = false;
 struct BallPosition { int x, y; bool flip; };
 
-/* 抽奖粒子 */
-struct Confetti { float x, y, vx, vy, rot, vr, s; BYTE r, g, b; };
-struct Burst   { float x, y, t0; BYTE r, g, b; };
+/* 抽奖动画：3D 翻滚彩屑 + 多层拖尾烟花 + 候选人滚动减速列表 */
+struct Confetti {
+    float x, y, vx, vy, rot, vr, flipPhase, flipSpeed, swayPhase, s, aspect;
+    BYTE r, g, b;
+};
+struct Burst {
+    float x, y, t0, maxR;
+    int spokes;
+    BYTE r, g, b;
+};
 static std::vector<Confetti> g_conf;
 static std::vector<Burst>    g_bursts;
+static std::vector<int>      g_lotteryRoll;      /* 揭晓前滚动的候选学号序列 */
+static bool                  g_lotteryBurstDone = false;
+static BYTE                  g_winAlpha = 255;   /* 窗口整体透明度（用于抽奖淡入淡出） */
 
 /* 抽签后焦点归还：记住点球前的前台窗口（PPT / 希沃等），抽完把焦点还给它。
    g_focusRestore 仅记录"外部程序窗口"，自身窗口/管理窗/输入框一律不记。
@@ -155,7 +210,7 @@ static HWND        g_lastExternalFg = NULL;
 static int         g_winX = 0, g_winY = 0;
 static int         g_winXSave = 0, g_winYSave = 0;   /* 抽奖大窗前的浮窗位置 */
 static bool        g_mouseDown = false, g_dragging = false, g_downBall = false, g_downPanel = false;
-static bool        g_pressWrong = false, g_pressClose = false;   /* 按下态（点击感） */
+/* 按下态已由 g_pressCloseCard / g_pressWrongCard / g_pressBatchWrong 按卡片索引管理 */
 static POINT       g_ptDown = {0,0};
 static POINT       g_dragBallStart = {0,0};
 
@@ -166,9 +221,10 @@ static Font       *g_fontTiny = NULL;
 static Font       *g_fontName = NULL;     /* 抽中姓名：更大更醒目 */
 static Font       *g_fontGiant = NULL;      /* 抽奖大窗：抽中学号 */
 static Font       *g_fontGiantGlow = NULL;  /* 抽奖大窗：学号光晕（更大更淡） */
-static Font       *g_fontDualNum  = NULL;   /* 双框：学号 */
-static Font       *g_fontDualName = NULL;   /* 双框：姓名 */
-static Font       *g_fontDualTiny = NULL;   /* 双框：顶部标题/按钮 */
+static Font       *g_fontDualNum  = NULL;   /* 多框：学号 */
+static Font       *g_fontDualName = NULL;   /* 2~3框：姓名 */
+static Font       *g_fontCompact  = NULL;   /* 4框：紧凑学号姓名 */
+static Font       *g_fontDualTiny = NULL;   /* 多框：顶部标题/按钮 */
 static FontFamily *g_family = NULL;
 
 #define SPIN_STEP     0.16f
@@ -176,10 +232,11 @@ static FontFamily *g_family = NULL;
 #define AUTO_HIDE_MS  300000    /* 结果显示后自动收起的默认时长（5 分钟），可由右键菜单修改 */
 #define TAP_SLOP      14        /* 判定为拖动的位移阈值（逻辑像素） */
 #define TOPMOST_MS    500       /* 周期性重申置顶的间隔（毫秒） */
-#define LOTTERY_SEC   5.0f      /* 抽奖动画总时长（秒） */
-#define WRONG_STEP    1.0       /* 答错每次 + 权重 */
-#define WRONG_CAP     8.0       /* 答错权重封顶（不能太高） */
-static const float BIG_W = 560.0f, BIG_H = 460.0f;  /* 抽奖大窗逻辑尺寸 */
+#define LOTTERY_REVEAL 1.65f    /* 滚动减速结束、揭晓中奖者时刻（秒） */
+#define LOTTERY_SEC    5.5f     /* 抽奖动画总时长（秒） */
+#define WRONG_STEP     1.0      /* 答错每次 + 权重 */
+#define WRONG_CAP      8.0      /* 答错权重封顶（不能太高） */
+static const float BIG_W = 600.0f, BIG_H = 440.0f;  /* 抽奖大窗逻辑尺寸 */
 
 static DWORD       g_hideMs = AUTO_HIDE_MS;         /* 面板结果停留时长（0=不自动收起），右键菜单可改 */
 
@@ -367,11 +424,10 @@ static bool HitBall(int x, int y)
 
 static void PanelFullRect(float &x, float &y, float &w, float &h)
 {
-    /* 面板紧贴球：只留 L_GAP 的间隙（球另一侧的 L_BALL_PAD 是给状态条的，不算进间隙）；
-       换向时整体镜像到球左侧。 */
+    /* 面板紧贴球：只留 L_GAP 的间隙；竖直底边锚定在状态条上方（L_TOP_H - 6），与球视觉对齐。 */
     x = g_flip ? S((float)(L_W - L_BALL_PAD - L_BALL - L_GAP - L_PANEL_W))
                : S((float)(L_BALL_PAD + L_BALL + L_GAP));
-    y = S((float)((L_TOP_H - L_PANEL_H) / 2));
+    y = S((float)(L_TOP_H - 6 - L_PANEL_H));
     w = S((float)L_PANEL_W);
     h = S((float)L_PANEL_H);
 
@@ -384,26 +440,25 @@ static void PanelFullRect(float &x, float &y, float &w, float &h)
     if (botLim > topLim && y > botLim) y = botLim;
 }
 
-/* 双框布局：上框为上次结果（平滑上移+缩小），下框为本次结果 */
-static void DualPanelRects(float &ax, float &topY, float &botY, float &rw, float &subH)
+/* 根据当前同时显示的卡片数量 n(1..4) 计算单张卡片目标尺寸、间距与底部锚定坐标。
+   总高度始终 <= 196 逻辑像素，严格停在状态条（Y=206）上方，且贴顶避让时 <= L_HWIN(332) 不裁切。 */
+static void StackMetrics(int n, float &cardW, float &cardH, float &gap)
 {
+    if (n <= 1)      { cardW = S((float)L_PANEL_W); cardH = S((float)L_PANEL_H); gap = 0.0f; }
+    else if (n == 2) { cardW = S(206.0f);           cardH = S(74.0f);            gap = S(5.0f); }
+    else if (n == 3) { cardW = S(206.0f);           cardH = S(60.0f);            gap = S(4.0f); }
+    else             { cardW = S(206.0f);           cardH = S(46.0f);            gap = S(4.0f); }
+}
+
+static void CardTargetRect(int index, int count, float &ax, float &y, float &rw, float &h)
+{
+    if (count < 1) count = 1;
     float sx, sy, sw, sh;
     PanelFullRect(sx, sy, sw, sh);
 
-    float dp = 1.0f;
-    if (g_dualAnimStart != 0) {
-        DWORD e = GetTickCount() - g_dualAnimStart;
-        float t = (float)e / (float)DUAL_ANIM_MS;
-        dp = (t >= 1.0f) ? 1.0f : (float)easeOut(t);
-    }
-
-    float targetW = S((float)L_PANEL_W_DUAL);
-    float targetH = S((float)L_PANEL_H_DUAL);
-    float gap     = S((float)L_DUAL_GAP);
-    float totalH  = targetH * 2.0f + gap;
-
-    float fullW = sw + (targetW - sw) * dp;
-    subH        = sh + (targetH - sh) * dp;
+    float fullW, cardH, gap;
+    StackMetrics(count, fullW, cardH, gap);
+    float totalH = cardH * (float)count + gap * (float)(count - 1);
 
     float pe = (float)easeOut(g_progress);
     if (pe > 1.0f) pe = 1.0f;
@@ -413,34 +468,69 @@ static void DualPanelRects(float &ax, float &topY, float &botY, float &rw, float
     float anchorX = g_flip ? (sx + sw - fullW) : sx;
     ax = g_flip ? (anchorX + fullW - rw) : anchorX;
 
-    /* 上框相对单框上移，并夹在工作区范围内防裁切 */
-    float targetTopY = S(4.0f);
+    /* 默认底边对齐 L_TOP_H - 6（状态条上方），旧框向上叠放；球贴屏幕上缘时整体向下避让 */
+    float stackTopY = S((float)(L_TOP_H - 6)) - totalH;
     const RECT work = WorkAreaAt(BallScreenPoint());
     float topLim = (float)(work.top - g_winY) + S(4.0f);
     float botLim = (float)(work.bottom - g_winY) - S(4.0f) - totalH;
-    if (targetTopY < topLim) targetTopY = topLim;
-    if (botLim > topLim && targetTopY > botLim) targetTopY = botLim;
+    if (stackTopY < topLim) stackTopY = topLim;
+    if (botLim > topLim && stackTopY > botLim) stackTopY = botLim;
 
-    topY = sy + (targetTopY - sy) * dp;
-    botY = topY + subH + gap;
+    y = stackTopY + (float)index * (cardH + gap);
+    h = cardH;
+}
+
+static void CardCurrentRect(int index, float &ax, float &y, float &rw, float &h)
+{
+    const int count = (int)g_cards.size();
+    CardTargetRect(index, count, ax, y, rw, h);
+    if (g_stackAnimStart == 0 || index < 0 || index >= count) return;
+    const ResultCard &card = g_cards[index];
+    if (!card.hasAnimFrom) return;
+
+    DWORD e = GetTickCount() - g_stackAnimStart;
+    float t = (float)e / (float)STACK_ANIM_MS;
+    if (t >= 1.0f) return;
+    float dp = (float)easeOut(t);
+    ax = card.animX0 + (ax - card.animX0) * dp;
+    y  = card.animY0 + (y  - card.animY0) * dp;
+    rw = card.animW0 + (rw - card.animW0) * dp;
+    h  = card.animH0 + (h  - card.animH0) * dp;
+}
+
+/* 记录当前各张卡片的屏幕位置，供后续增删卡片时平滑过渡 */
+static void SnapshotCardRects()
+{
+    for (int i = 0; i < (int)g_cards.size(); ++i) {
+        float ax, y, rw, h;
+        CardCurrentRect(i, ax, y, rw, h);
+        g_cards[i].hasAnimFrom = true;
+        g_cards[i].animX0 = ax;
+        g_cards[i].animY0 = y;
+        g_cards[i].animW0 = rw;
+        g_cards[i].animH0 = h;
+    }
+}
+
+static int HitCardIndex(int x, int y)
+{
+    if (g_collapsed || g_progress <= 0.02 || g_cards.empty()) return -1;
+    for (int i = (int)g_cards.size() - 1; i >= 0; --i) {
+        float ax, cy, rw, ch;
+        CardCurrentRect(i, ax, cy, rw, ch);
+        if (x >= ax - S(2) && x <= ax + rw + S(2) && y >= cy && y <= cy + ch) return i;
+    }
+    return -1;
 }
 
 static bool HitPanel(int x, int y)
 {
-    if (g_collapsed) return false;             /* 收起态没有面板 */
-    if (g_progress <= 0.02) return false;
-    if (g_dualPanel && g_prevResult > 0) {
-        float ax, topY, botY, rw, subH;
-        DualPanelRects(ax, topY, botY, rw, subH);
-        bool inX = (x >= ax - S(2) && x <= ax + rw + S(2));
-        bool inTop = (y >= topY && y <= topY + subH);
-        bool inBot = (y >= botY && y <= botY + subH);
-        return inX && (inTop || inBot);
-    }
+    if (g_collapsed || g_progress <= 0.02) return false;
+    if (!g_cards.empty()) return HitCardIndex(x, y) >= 0;
     float px, py, pw, ph;
     PanelFullRect(px, py, pw, ph);
     float rw = pw * (float)easeOut(g_progress);
-    float left = g_flip ? (px + pw - rw) : px;   /* 换向后从右缘向左生长 */
+    float left = g_flip ? (px + pw - rw) : px;
     return x >= left - S(2) && x <= left + rw && y >= py && y <= py + ph;
 }
 
@@ -496,6 +586,20 @@ static void DrawBall(Graphics &g)
         RectF arcR(cx - sr, cy - sr, sr * 2, sr * 2);
         g.DrawArc(&sp, arcR, g_spin * 57.29578f, 96.0f);
     }
+
+    /* 连抽模式角标（×N），提醒当前处于多人连抽状态 */
+    if (g_drawCount > 1 && g_fontDualTiny) {
+        float bw = S(26.0f), bh = S(16.0f);
+        RectF badge(cx + r - bw + S(3.0f), cy + r - bh + S(2.0f), bw, bh);
+        GraphicsPath bp;
+        GetRoundRect(bp, badge, bh * 0.5f);
+        SolidBrush bbg(Color(242, 235, 110, 72));
+        g.FillPath(&bbg, &bp);
+        Pen bbd(Color(220, 255, 245, 235), S(1.0f));
+        g.DrawPath(&bbd, &bp);
+        std::wstring btxt = L"×" + IntToW(g_drawCount);
+        g.DrawString(btxt.c_str(), -1, g_fontDualTiny, badge, &sf, &wb);
+    }
 }
 
 /* V3.1.0 收起态：屏幕边缘一枚细长药丸 + ">" 箭头，点它把整颗球放出来。
@@ -546,113 +650,225 @@ static void DrawHandle(Graphics &g)
     g.DrawLine(&arrow, tail, my + arm, tip, my);
 }
 
-/* 面板右上角的「叉叉」关闭按钮 */
-static void CloseBtnRect(float &x, float &y, float &w, float &h)
-{
-    float px, py, pw, ph;
-    PanelFullRect(px, py, pw, ph);
-    x = px + pw - S(24.0f);
-    y = py + S(5.0f);
-    w = S(18.0f);
-    h = S(18.0f);
-}
-
-static void CardCloseBtnRect(float cx, float cy, float cw, float &x, float &y, float &w, float &h)
-{
-    w = S(16.0f); h = S(16.0f);
-    x = cx + cw - S(21.0f);
-    y = cy + S(4.0f);
-}
-
-static void CardWrongBtnRect(float cx, float cy, float cw, float ch, bool compact,
-                             float &x, float &y, float &w, float &h)
-{
-    x = cx + cw * 0.05f;
-    w = cw * 0.90f;
-    h = compact ? S(19.0f) : S(22.0f);
-    y = cy + ch - h - S(4.0f);
-}
-
+/* 面板/卡片按钮几何与命中检测（统一支持 1~4 张叠放卡片与连抽多人卡片） */
 static bool HitRectPad(int px, int py, float x, float y, float w, float h, float pad)
 {
     return px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad;
 }
 
-static bool HitPrevClose(int x, int y)
+static void CardCloseBtnRect(int count, float cx, float cy, float cw, float &x, float &y, float &w, float &h)
 {
-    if (!g_dualPanel || g_prevResult <= 0 || g_progress < 0.9) return false;
-    float ax, topY, botY, rw, subH, bx, by, bw, bh;
-    DualPanelRects(ax, topY, botY, rw, subH);
-    CardCloseBtnRect(ax, topY, rw, bx, by, bw, bh);
-    return HitRectPad(x, y, bx, by, bw, bh, S(3.0f));
-}
-
-static bool HitPrevWrong(int x, int y)
-{
-    if (!g_dualPanel || g_prevResult <= 0 || g_prevDate != g_curDate || g_lotteryAnim || !g_target) return false;
-    if (g_progress < 0.9) return false;
-    float ax, topY, botY, rw, subH, wx, wy, ww, wh;
-    DualPanelRects(ax, topY, botY, rw, subH);
-    CardWrongBtnRect(ax, topY, rw, subH, true, wx, wy, ww, wh);
-    return HitRectPad(x, y, wx, wy, ww, wh, S(2.0f));
-}
-
-static bool HitClose(int x, int y)
-{
-    if (g_progress < 0.9) return false;          /* 面板未完全展开不响应 */
-    float bx, by, bw, bh;
-    if (g_dualPanel && g_prevResult > 0) {
-        float ax, topY, botY, rw, subH;
-        DualPanelRects(ax, topY, botY, rw, subH);
-        CardCloseBtnRect(ax, botY, rw, bx, by, bw, bh);
+    if (count <= 1) {
+        w = S(18.0f); h = S(18.0f);
+        x = cx + cw - S(24.0f);
+        y = cy + S(5.0f);
+    } else if (count == 2) {
+        w = S(15.0f); h = S(15.0f);
+        x = cx + cw - S(19.0f);
+        y = cy + S(3.0f);
     } else {
-        CloseBtnRect(bx, by, bw, bh);
+        w = S(14.0f); h = S(14.0f);
+        x = cx + cw - S(17.5f);
+        y = cy + S(2.5f);
     }
-    return HitRectPad(x, y, bx, by, bw, bh, S(3.0f));
 }
 
-static void WrongBtnRect(float &x, float &y, float &w, float &h)
+static void CardWrongBtnRect(int count, float cx, float cy, float cw, float ch,
+                             float &x, float &y, float &w, float &h)
 {
-    float px, py, pw, ph;
-    PanelFullRect(px, py, pw, ph);
-    x = px + pw * 0.04f;
-    y = py + ph - S(26.0f);
-    w = pw * 0.92f;
-    h = S(22.0f);
+    if (count <= 1) {
+        x = cx + cw * 0.04f;
+        w = cw * 0.92f;
+        h = S(22.0f);
+        y = cy + ch - S(26.0f);
+    } else if (count == 2) {
+        x = cx + cw * 0.05f;
+        w = cw * 0.90f;
+        h = S(18.0f);
+        y = cy + ch - h - S(3.5f);
+    } else {
+        /* 3~4 张紧凑卡：右侧横向药丸按钮，给左侧学号+姓名留足宽度 */
+        w = (count == 3) ? S(58.0f) : S(48.0f);
+        h = (count == 3) ? S(24.0f) : S(21.0f);
+        float topOff = (count == 3) ? S(17.0f) : S(15.0f);
+        float rowH   = ch - topOff - S(3.0f);
+        if (h > rowH) h = rowH;
+        x = cx + cw - w - S(6.0f);
+        y = cy + topOff + (rowH - h) * 0.5f;
+    }
 }
 
-static void DrawCompactCard(Graphics &g, float ax, float y, float rw, float h,
-                            const std::wstring &caption, int sid, int dateKey,
-                            bool drawing, bool isCurrent, bool pressClose, bool pressWrong)
+/* 连抽多人面板（N >= 2）：在标准 240×134 面板内自适应 1 列（2~3 人）或 2 列（4~10 人）网格 */
+static bool BatchCellRect(int index, int total, float ax, float y, float rw, float h,
+                          RectF &cellR, RectF &wrongR)
 {
-    if (rw < S(2.0f) || h < S(2.0f)) return;
-    float radius = S(14.0f);
+    if (index < 0 || index >= total || total < 2) return false;
+    const float padX = S(8.0f);
+    const float bodyTop = y + S(27.0f);
+    const float bodyW = rw - padX * 2.0f;
+    const float bodyH = h - S(33.0f);
+    if (bodyW < S(20.0f) || bodyH < S(20.0f)) return false;
+
+    const int cols = (total <= 3) ? 1 : 2;
+    const int rows = (total + cols - 1) / cols;
+    const float gapX = S(5.0f);
+    const float gapY = (rows >= 4) ? S(2.5f) : S(4.0f);
+    const float cellW = (bodyW - gapX * (float)(cols - 1)) / (float)cols;
+    const float cellH = (bodyH - gapY * (float)(rows - 1)) / (float)rows;
+
+    const int col = index % cols;
+    const int row = index / cols;
+    const float cx = ax + padX + (float)col * (cellW + gapX);
+    const float cy = bodyTop + (float)row * (cellH + gapY);
+    cellR = RectF(cx, cy, cellW, cellH);
+
+    const float btnW = (cols == 1) ? S(56.0f) : S(22.0f);
+    const float btnH = (cellH > S(24.0f)) ? S(20.0f) : (cellH - S(3.0f));
+    const float btnX = cx + cellW - btnW - S(4.0f);
+    const float btnY = cy + (cellH - btnH) * 0.5f;
+    wrongR = RectF(btnX, btnY, btnW, btnH);
+    return true;
+}
+
+static int HitBatchWrong(int x, int y)
+{
+    if (g_lotteryAnim || !g_target || g_progress < 0.9 || g_cards.size() != 1) return -1;
+    const ResultCard &card = g_cards[0];
+    if (card.drawing || card.batchItems.size() < 2 || card.dateKey != g_curDate) return -1;
+    float ax, cy, rw, ch;
+    CardCurrentRect(0, ax, cy, rw, ch);
+    const int total = (int)card.batchItems.size();
+    for (int i = 0; i < total; ++i) {
+        RectF cellR, wrongR;
+        if (!BatchCellRect(i, total, ax, cy, rw, ch, cellR, wrongR)) continue;
+        if (HitRectPad(x, y, wrongR.X, wrongR.Y, wrongR.Width, wrongR.Height, S(2.0f)))
+            return i;
+    }
+    return -1;
+}
+
+static int HitCardClose(int x, int y)
+{
+    if (g_progress < 0.9 || g_cards.empty()) return -1;
+    const int count = (int)g_cards.size();
+    for (int i = count - 1; i >= 0; --i) {
+        float ax, cy, rw, ch, bx, by, bw, bh;
+        CardCurrentRect(i, ax, cy, rw, ch);
+        CardCloseBtnRect(count, ax, cy, rw, bx, by, bw, bh);
+        if (HitRectPad(x, y, bx, by, bw, bh, S(3.0f))) return i;
+    }
+    return -1;
+}
+
+static int HitCardWrong(int x, int y)
+{
+    if (g_lotteryAnim || !g_target || g_progress < 0.9 || g_cards.empty()) return -1;
+    const int count = (int)g_cards.size();
+    for (int i = count - 1; i >= 0; --i) {
+        const ResultCard &card = g_cards[i];
+        if (card.drawing || card.sid <= 0 || card.batchItems.size() >= 2 || card.dateKey != g_curDate) continue;
+        float ax, cy, rw, ch, wx, wy, ww, wh;
+        CardCurrentRect(i, ax, cy, rw, ch);
+        CardWrongBtnRect(count, ax, cy, rw, ch, wx, wy, ww, wh);
+        if (HitRectPad(x, y, wx, wy, ww, wh, S(2.0f))) return i;
+    }
+    return -1;
+}
+
+static void DrawBatchPanel(Graphics &g, const ResultCard &card, float ax, float y, float rw, float h, float pe, StringFormat &sf)
+{
+    const int total = (int)card.batchItems.size();
+    const int cols = (total <= 3) ? 1 : 2;
+    const bool canBump = (!g_lotteryAnim && card.dateKey == g_curDate);
+
+    StringFormat sfLeft;
+    sfLeft.SetAlignment(StringAlignmentNear);
+    sfLeft.SetLineAlignment(StringAlignmentCenter);
+    sfLeft.SetFormatFlags(StringFormatFlagsNoWrap);
+    sfLeft.SetTrimming(StringTrimmingEllipsisCharacter);
+
+    for (int i = 0; i < total; ++i) {
+        RectF cellR, wrongR;
+        if (!BatchCellRect(i, total, ax, y, rw, h, cellR, wrongR)) continue;
+        const BatchItem &item = card.batchItems[i];
+
+        GraphicsPath cp;
+        GetRoundRect(cp, cellR, S(8.0f));
+        SolidBrush cbgDark(Color(135, 18, 24, 44));
+        g.FillPath(&cbgDark, &cp);
+        Pen cbd(Color(70, 145, 190, 255), S(0.9f));
+        g.DrawPath(&cbd, &cp);
+
+        std::wstring nm = StudentName(item.sid);
+        std::wstring txt = nm.empty() ? IntToW(item.sid) : (IntToW(item.sid) + L" " + nm);
+        float textW = (canBump && pe > 0.90f) ? (wrongR.X - cellR.X - S(6.0f)) : (cellR.Width - S(10.0f));
+        if (textW > S(8.0f)) {
+            RectF tr(cellR.X + S(6.0f), cellR.Y, textW, cellR.Height);
+            SolidBrush nb(Color(255, 245, 248, 255));
+            Font *f = (cols == 1) ? g_fontDualName : (total <= 6 ? g_fontTiny : g_fontDualTiny);
+            g.DrawString(txt.c_str(), -1, f, tr, &sfLeft, &nb);
+        }
+
+        if (canBump && pe > 0.92f) {
+            GraphicsPath wp;
+            GetRoundRect(wp, wrongR, S(6.0f));
+            const bool pressed = (g_pressBatchWrong == i && !item.wrongBumped);
+            if (item.wrongBumped) {
+                SolidBrush wbb(Color(205, 48, 145, 95));
+                g.FillPath(&wbb, &wp);
+                Pen wbp(Color(180, 140, 235, 180), S(0.9f));
+                g.DrawPath(&wbp, &wp);
+                SolidBrush wbt(Color(255, 228, 255, 238));
+                g.DrawString(cols == 1 ? L"✓ 已加权" : L"✓", -1, g_fontDualTiny, wrongR, &sf, &wbt);
+            } else {
+                SolidBrush wbb(pressed ? Color(255, 165, 45, 55) : Color(215, 208, 68, 80));
+                g.FillPath(&wbb, &wp);
+                Pen wbp(Color(pressed ? 255 : 175, 255, 180, 180), S(0.9f));
+                g.DrawPath(&wbp, &wp);
+                SolidBrush wbt(Color(255, 240, 220, 255));
+                RectF wtr(wrongR.X, wrongR.Y + (pressed ? S(1.0f) : 0.0f), wrongR.Width, wrongR.Height);
+                g.DrawString(cols == 1 ? L"答错" : L"×", -1, g_fontDualTiny, wtr, &sf, &wbt);
+            }
+        }
+    }
+}
+
+static void DrawStackCard(Graphics &g, int index, int count, const ResultCard &card,
+                          float ax, float y, float rw, float h, float pe)
+{
+    if (rw < S(4.0f) || h < S(8.0f)) return;
+    const bool isNewest = (index == count - 1);
+    float radius = (count <= 1) ? S(20.0f) : (count == 2 ? S(13.0f) : S(11.0f));
     if (radius > rw * 0.5f) radius = rw * 0.5f;
     if (radius > h * 0.5f)  radius = h * 0.5f;
     RectF full(ax, y, rw, h);
 
     /* 柔和投影 */
     {
-        float pad = S(4.0f);
+        float pad = (count <= 1) ? S(6.0f) : S(3.5f);
         RectF sr(ax - pad, y - pad + S(2.0f), rw + pad * 2, h + pad * 2);
         GraphicsPath sp;
-        GetRoundRect(sp, sr, radius + pad * 0.6f);
+        GetRoundRect(sp, sr, radius + pad * 0.5f);
         int c = 1;
         PathGradientBrush spb(&sp);
-        spb.SetCenterColor(Color(65, 8, 14, 40));
+        spb.SetCenterColor(Color(count <= 1 ? 75 : 58, 8, 14, 40));
         Color se[] = { Color(0, 8, 14, 40) };
         spb.SetSurroundColors(se, &c);
         g.FillPath(&spb, &sp);
     }
 
+    /* 卡片主体：最新一张略亮，方便老师一眼锁定刚抽到的人 */
     GraphicsPath path;
     GetRoundRect(path, full, radius);
     LinearGradientBrush lgb(PointF(ax, y), PointF(ax, y + h),
-                            isCurrent ? Color(246, 46, 56, 82) : Color(230, 38, 46, 68),
-                            isCurrent ? Color(246, 24, 30, 50) : Color(230, 20, 25, 42));
+                            isNewest ? Color(246, 46, 56, 82) : Color(230, 35, 43, 64),
+                            isNewest ? Color(246, 24, 30, 50) : Color(230, 20, 25, 42));
     g.FillPath(&lgb, &path);
-    Pen bd(isCurrent ? Color(175, 130, 195, 255) : Color(110, 115, 165, 230), S(1.1f));
+    Pen bd(isNewest ? Color(175, 130, 195, 255) : Color(108, 115, 165, 230),
+           (count <= 1) ? S(1.2f) : S(1.05f));
     g.DrawPath(&bd, &path);
+
+    if (h < S(30.0f) || rw < S(36.0f)) return;
 
     StringFormat sf;
     sf.SetAlignment(StringAlignmentCenter);
@@ -660,173 +876,214 @@ static void DrawCompactCard(Graphics &g, float ax, float y, float rw, float h,
     sf.SetFormatFlags(StringFormatFlagsNoWrap);
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
 
-    if (g_progress > 0.95) {
+    const bool pressClose = (g_pressCloseCard == index);
+    const bool pressWrong = (g_pressWrongCard == index);
+
+    /* 右上角关闭按钮 */
+    if (pe > 0.95f) {
         float bx, by, bw, bh;
-        CardCloseBtnRect(ax, y, rw, bx, by, bw, bh);
+        CardCloseBtnRect(count, ax, y, rw, bx, by, bw, bh);
         GraphicsPath cp;
-        GetRoundRect(cp, RectF(bx, by, bw, bh), S(5.0f));
-        SolidBrush cbg(pressClose ? Color(240, 130, 70, 100) : Color(95, 255, 255, 255));
+        GetRoundRect(cp, RectF(bx, by, bw, bh), (count <= 1) ? S(6.0f) : S(4.5f));
+        SolidBrush cbg(pressClose ? Color(240, 130, 70, 100)
+                                  : Color(count <= 1 ? 110 : 90, 255, 255, 255));
         g.FillPath(&cbg, &cp);
         SolidBrush cxt(Color(255, 235, 240, 255));
-        g.DrawString(L"×", -1, g_fontDualTiny, RectF(bx, by + (pressClose ? S(1.0f) : 0.0f), bw, bh), &sf, &cxt);
+        g.DrawString(L"×", -1, (count <= 1) ? g_fontTiny : g_fontDualTiny,
+                     RectF(bx, by + (pressClose ? S(1.0f) : 0.0f), bw, bh), &sf, &cxt);
     }
 
-    SolidBrush capB(isCurrent ? Color(220, 168, 205, 255) : Color(185, 160, 190, 235));
-    g.DrawString(caption.c_str(), -1, g_fontDualTiny,
-                 RectF(ax + S(18.0f), y + S(3.0f), rw - S(40.0f), S(16.0f)), &sf, &capB);
+    const wchar_t *capText = card.drawing ? L"抽取中" : card.caption.c_str();
+    SolidBrush capB(isNewest ? Color(218, 168, 205, 255) : Color(180, 158, 188, 232));
 
-    if (sid > 0 && !drawing) {
-        std::wstring nm = StudentName(sid);
-        std::wstring line = nm.empty() ? IntToW(sid) : (IntToW(sid) + L"  " + nm);
-        SolidBrush nb(isCurrent ? Color(255, 255, 255, 255) : Color(235, 220, 232, 255));
-        g.DrawString(line.c_str(), -1, nm.empty() ? g_fontDualNum : g_fontDualName,
-                     RectF(ax + S(8.0f), y + S(20.0f), rw - S(16.0f), S(34.0f)), &sf, &nb);
+    /* ---------- 样式 A：单张大卡（1 张，含连抽多人网格） ---------- */
+    if (count <= 1) {
+        g.DrawString(capText, -1, g_fontSmall, RectF(ax + S(18.0f), y + S(6.0f), rw - S(44.0f), S(20.0f)), &sf, &capB);
+        if (card.batchItems.size() >= 2 && !card.drawing) {
+            DrawBatchPanel(g, card, ax, y, rw, h, pe, sf);
+        } else if (card.sid > 0 && !card.drawing) {
+            SolidBrush nb(Color(255, 255, 255, 255));
+            g.DrawString(IntToW(card.sid).c_str(), -1, g_fontBig, RectF(ax, y + S(26.0f), rw, S(52.0f)), &sf, &nb);
 
-        if (!g_lotteryAnim && dateKey == g_curDate) {
-            float wx, wy, ww, wh;
-            CardWrongBtnRect(ax, y, rw, h, true, wx, wy, ww, wh);
-            GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(8.0f));
-            SolidBrush wbb(pressWrong ? Color(255, 165, 45, 55)
-                                      : (isCurrent ? Color(220, 210, 70, 80) : Color(175, 185, 65, 78)));
-            g.FillPath(&wbb, &wp);
-            Pen wbp(Color(pressWrong ? 255 : 170, 255, 180, 180), S(0.9f));
-            g.DrawPath(&wbp, &wp);
-            SolidBrush wbt(Color(255, 235, 215, 255));
-            g.DrawString(L"× 答错加权", -1, g_fontDualTiny,
-                         RectF(wx, wy + (pressWrong ? S(1.0f) : 0.0f), ww, wh), &sf, &wbt);
-        } else if (!g_lotteryAnim) {
-            float wx, wy, ww, wh;
-            CardWrongBtnRect(ax, y, rw, h, true, wx, wy, ww, wh);
-            SolidBrush note(Color(215, 205, 205, 215));
-            g.DrawString(L"结果已跨日", -1, g_fontDualTiny, RectF(wx, wy, ww, wh), &sf, &note);
+            std::wstring nm = StudentName(card.sid);
+            if (!nm.empty()) {
+                SolidBrush nbb(Color(235, 205, 228, 255));
+                g.DrawString(nm.c_str(), -1, g_fontName, RectF(ax, y + S(80.0f), rw, S(28.0f)), &sf, &nbb);
+            }
+
+            if (!g_lotteryAnim && card.dateKey == g_curDate) {
+                float wx, wy, ww, wh;
+                CardWrongBtnRect(1, ax, y, rw, h, wx, wy, ww, wh);
+                GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(10.0f));
+                if (card.wrongBumped) {
+                    SolidBrush wbb(Color(210, 48, 145, 95));
+                    g.FillPath(&wbb, &wp);
+                    Pen wbp(Color(190, 140, 235, 180), S(1.0f));
+                    g.DrawPath(&wbp, &wp);
+                    SolidBrush wbt(Color(255, 228, 255, 238));
+                    g.DrawString(L"✓ 已加权", -1, g_fontTiny, RectF(wx, wy, ww, wh), &sf, &wbt);
+                } else {
+                    SolidBrush wbb(pressWrong ? Color(255, 165, 45, 55) : Color(225, 210, 70, 80));
+                    g.FillPath(&wbb, &wp);
+                    Pen wbp(Color(pressWrong ? 255 : 190, 255, 180, 180), S(1.0f));
+                    g.DrawPath(&wbp, &wp);
+                    SolidBrush wbt(Color(255, 225, 205, 255));
+                    g.DrawString(L"× 答错加权", -1, g_fontTiny,
+                                 RectF(wx, wy + (pressWrong ? S(1.0f) : 0.0f), ww, wh), &sf, &wbt);
+                }
+            } else if (!g_lotteryAnim) {
+                float wx, wy, ww, wh;
+                CardWrongBtnRect(1, ax, y, rw, h, wx, wy, ww, wh);
+                SolidBrush note(Color(215, 205, 205, 215));
+                g.DrawString(L"结果已跨日", -1, g_fontTiny, RectF(wx, wy, ww, wh), &sf, &note);
+            }
+        } else if (!card.drawing && card.sid == 0) {
+            SolidBrush eb(Color(230, 255, 200, 200));
+            g.DrawString(L"无可抽学生 · 请检查名单和本科权重", -1, g_fontTiny,
+                         RectF(ax, y + S(48.0f), rw, S(30.0f)), &sf, &eb);
         }
-    } else if (drawing) {
+        return;
+    }
+
+    /* ---------- 样式 B：2 张紧凑卡（3 行纵向布局） ---------- */
+    if (count == 2) {
+        g.DrawString(capText, -1, g_fontDualTiny,
+                     RectF(ax + S(16.0f), y + S(2.5f), rw - S(36.0f), S(14.0f)), &sf, &capB);
+        if (card.sid > 0 && !card.drawing) {
+            std::wstring nm = StudentName(card.sid);
+            std::wstring line = nm.empty() ? IntToW(card.sid) : (IntToW(card.sid) + L"  " + nm);
+            SolidBrush nb(isNewest ? Color(255, 255, 255, 255) : Color(235, 220, 232, 255));
+            g.DrawString(line.c_str(), -1, nm.empty() ? g_fontDualNum : g_fontDualName,
+                         RectF(ax + S(8.0f), y + S(18.0f), rw - S(16.0f), S(30.0f)), &sf, &nb);
+
+            if (!g_lotteryAnim && card.dateKey == g_curDate) {
+                float wx, wy, ww, wh;
+                CardWrongBtnRect(2, ax, y, rw, h, wx, wy, ww, wh);
+                GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(7.5f));
+                if (card.wrongBumped) {
+                    SolidBrush wbb(Color(200, 48, 145, 95));
+                    g.FillPath(&wbb, &wp);
+                    Pen wbp(Color(180, 140, 235, 180), S(0.9f));
+                    g.DrawPath(&wbp, &wp);
+                    SolidBrush wbt(Color(255, 225, 255, 235));
+                    g.DrawString(L"✓ 已加权", -1, g_fontDualTiny, RectF(wx, wy, ww, wh), &sf, &wbt);
+                } else {
+                    SolidBrush wbb(pressWrong ? Color(255, 165, 45, 55)
+                                              : (isNewest ? Color(220, 210, 70, 80) : Color(175, 185, 65, 78)));
+                    g.FillPath(&wbb, &wp);
+                    Pen wbp(Color(pressWrong ? 255 : 170, 255, 180, 180), S(0.9f));
+                    g.DrawPath(&wbp, &wp);
+                    SolidBrush wbt(Color(255, 235, 215, 255));
+                    g.DrawString(L"× 答错加权", -1, g_fontDualTiny,
+                                 RectF(wx, wy + (pressWrong ? S(1.0f) : 0.0f), ww, wh), &sf, &wbt);
+                }
+            } else if (!g_lotteryAnim) {
+                float wx, wy, ww, wh;
+                CardWrongBtnRect(2, ax, y, rw, h, wx, wy, ww, wh);
+                SolidBrush note(Color(215, 205, 205, 215));
+                g.DrawString(L"结果已跨日", -1, g_fontDualTiny, RectF(wx, wy, ww, wh), &sf, &note);
+            }
+        } else if (card.drawing) {
+            SolidBrush nb(Color(220, 190, 220, 255));
+            g.DrawString(L"正在抽取…", -1, g_fontDualName,
+                         RectF(ax + S(8.0f), y + S(22.0f), rw - S(16.0f), S(34.0f)), &sf, &nb);
+        } else if (card.sid == 0) {
+            SolidBrush eb(Color(230, 255, 200, 200));
+            g.DrawString(L"无可抽学生", -1, g_fontDualTiny,
+                         RectF(ax + S(8.0f), y + S(26.0f), rw - S(16.0f), S(22.0f)), &sf, &eb);
+        }
+        return;
+    }
+
+    /* ---------- 样式 C：3~4 张叠放卡（顶部小标题 + 底部左侧姓名 / 右侧答错按钮） ---------- */
+    StringFormat sfLeft;
+    sfLeft.SetAlignment(StringAlignmentNear);
+    sfLeft.SetLineAlignment(StringAlignmentCenter);
+    sfLeft.SetFormatFlags(StringFormatFlagsNoWrap);
+    sfLeft.SetTrimming(StringTrimmingEllipsisCharacter);
+
+    float topH = (count == 3) ? S(15.0f) : S(13.5f);
+    g.DrawString(capText, -1, g_fontDualTiny,
+                 RectF(ax + S(8.0f), y + S(2.0f), rw - S(28.0f), topH), &sfLeft, &capB);
+
+    float rowY = y + topH + S(1.5f);
+    float rowH = h - topH - S(4.0f);
+    if (card.sid > 0 && !card.drawing) {
+        float wx, wy, ww, wh;
+        CardWrongBtnRect(count, ax, y, rw, h, wx, wy, ww, wh);
+        const bool showBtn = (!g_lotteryAnim && card.dateKey == g_curDate && pe > 0.92f);
+
+        std::wstring nm = StudentName(card.sid);
+        std::wstring line = nm.empty() ? IntToW(card.sid) : (IntToW(card.sid) + L"  " + nm);
+        float textW = showBtn ? (wx - ax - S(12.0f)) : (rw - S(16.0f));
+        if (textW > S(12.0f)) {
+            SolidBrush nb(isNewest ? Color(255, 255, 255, 255) : Color(235, 222, 234, 255));
+            Font *f = (count == 3) ? g_fontDualName : g_fontCompact;
+            g.DrawString(line.c_str(), -1, f, RectF(ax + S(8.0f), rowY, textW, rowH), &sfLeft, &nb);
+        }
+
+        if (showBtn) {
+            GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(6.5f));
+            if (card.wrongBumped) {
+                SolidBrush wbb(Color(200, 48, 145, 95));
+                g.FillPath(&wbb, &wp);
+                Pen wbp(Color(180, 140, 235, 180), S(0.9f));
+                g.DrawPath(&wbp, &wp);
+                SolidBrush wbt(Color(255, 225, 255, 235));
+                g.DrawString(count == 3 ? L"✓ 已加权" : L"✓", -1, g_fontDualTiny, RectF(wx, wy, ww, wh), &sf, &wbt);
+            } else {
+                SolidBrush wbb(pressWrong ? Color(255, 165, 45, 55)
+                                          : (isNewest ? Color(220, 210, 70, 80) : Color(175, 185, 65, 78)));
+                g.FillPath(&wbb, &wp);
+                Pen wbp(Color(pressWrong ? 255 : 170, 255, 180, 180), S(0.9f));
+                g.DrawPath(&wbp, &wp);
+                SolidBrush wbt(Color(255, 238, 220, 255));
+                g.DrawString(L"答错", -1, g_fontDualTiny,
+                             RectF(wx, wy + (pressWrong ? S(1.0f) : 0.0f), ww, wh), &sf, &wbt);
+            }
+        }
+    } else if (card.drawing) {
         SolidBrush nb(Color(220, 190, 220, 255));
-        g.DrawString(L"正在抽取…", -1, g_fontDualName,
-                     RectF(ax + S(8.0f), y + S(24.0f), rw - S(16.0f), S(36.0f)), &sf, &nb);
-    } else if (sid == 0) {
+        g.DrawString(L"正在抽取…", -1, (count == 3) ? g_fontDualName : g_fontCompact,
+                     RectF(ax + S(8.0f), rowY, rw - S(16.0f), rowH), &sfLeft, &nb);
+    } else if (card.sid == 0) {
         SolidBrush eb(Color(230, 255, 200, 200));
         g.DrawString(L"无可抽学生", -1, g_fontDualTiny,
-                     RectF(ax + S(8.0f), y + S(28.0f), rw - S(16.0f), S(24.0f)), &sf, &eb);
+                     RectF(ax + S(8.0f), rowY, rw - S(16.0f), rowH), &sfLeft, &eb);
     }
 }
 
 static void DrawPanel(Graphics &g)
 {
     if (g_progress <= 0.001) return;
+    float pe = (float)easeOut(g_progress);
+    if (pe > 1.0f) pe = 1.0f;
 
-    if (g_dualPanel && g_prevResult > 0) {
-        float ax, topY, botY, rw, subH;
-        DualPanelRects(ax, topY, botY, rw, subH);
-        DrawCompactCard(g, ax, topY, rw, subH, L"上次 · " + g_prevCaption,
-                        g_prevResult, g_prevDate, false, false, g_pressPrevClose, g_pressPrevWrong);
-        DrawCompactCard(g, ax, botY, rw, subH, g_drawing ? L"抽取中" : g_resultCaption,
-                        g_result, g_resultDate, g_drawing, true, g_pressClose, g_pressWrong);
+    if (!g_cards.empty()) {
+        const int count = (int)g_cards.size();
+        for (int i = 0; i < count; ++i) {
+            float ax, cy, rw, ch;
+            CardCurrentRect(i, ax, cy, rw, ch);
+            DrawStackCard(g, i, count, g_cards[i], ax, cy, rw, ch, pe);
+        }
         return;
     }
 
+    /* 收起动画尾段（g_cards 已空、g_progress -> 0）：画空底板收回球内 */
     float x, y, w, h;
     PanelFullRect(x, y, w, h);
-
-    /* 用"宽度随进度变化"来实现滑出/收起，不依赖 SetClip */
-    float pe = (float)easeOut(g_progress);
-    if (pe > 1.0f) pe = 1.0f;
     float rw = w * pe;
     if (rw < S(2.0f)) return;
-
     float radius = S(20.0f);
     if (radius > rw * 0.5f) radius = rw * 0.5f;
-    float ax = g_flip ? (x + w - rw) : x;   /* 可见区域左缘：换向后锚定右缘、向左生长 */
-    RectF full(ax, y, rw, h);
-
-    /* 面板柔和投影 */
-    {
-        float pad = S(6.0f);
-        RectF sr(ax - pad, y - pad + S(3.0f), rw + pad * 2, h + pad * 2);
-        GraphicsPath sp;
-        GetRoundRect(sp, sr, radius + pad * 0.7f);
-        int c = 1;
-        PathGradientBrush spb(&sp);
-        spb.SetCenterColor(Color(75, 8, 14, 40));
-        Color se[] = { Color(0, 8, 14, 40) };
-        spb.SetSurroundColors(se, &c);
-        g.FillPath(&spb, &sp);
-    }
-
-    /* 面板主体 */
+    float ax = g_flip ? (x + w - rw) : x;
     GraphicsPath path;
-    GetRoundRect(path, full, radius);
+    GetRoundRect(path, RectF(ax, y, rw, h), radius);
     LinearGradientBrush lgb(PointF(ax, y), PointF(ax, y + h),
                             Color(246, 46, 56, 82), Color(246, 24, 30, 50));
     g.FillPath(&lgb, &path);
     Pen bd(Color(150, 120, 180, 255), S(1.2f));
     g.DrawPath(&bd, &path);
-
-    /* 文字 */
-    StringFormat sf;
-    sf.SetAlignment(StringAlignmentCenter);
-    sf.SetLineAlignment(StringAlignmentCenter);
-    /* 单行 + 超长省略号：顶部标题会拼「科目 · 第几节 · 特殊(周x) · 手动 · 本节(xx)」，
-       科目名长一点就会冲出面板边缘，这里让它自己截断。 */
-    sf.SetFormatFlags(StringFormatFlagsNoWrap);
-    sf.SetTrimming(StringTrimmingEllipsisCharacter);
-
-    /* 右上角叉叉：面板基本展开后才显示 */
-    if (pe > 0.95f) {
-        float bx, by, bw, bh;
-        CloseBtnRect(bx, by, bw, bh);
-        GraphicsPath cp;
-        GetRoundRect(cp, RectF(bx, by, bw, bh), S(6.0f));
-        SolidBrush cbg(g_pressClose ? Color(240, 130, 70, 100)
-                                    : Color(110, 255, 255, 255));
-        g.FillPath(&cbg, &cp);
-        RectF ctr(bx, by + (g_pressClose ? S(1.0f) : 0.0f), bw, bh);
-        SolidBrush cxt(Color(255, 235, 240, 255));
-        g.DrawString(L"×", -1, g_fontTiny, ctr, &sf, &cxt);
-    }
-
-    const wchar_t *cap = g_drawing ? L"抽取中" : g_resultCaption.c_str();
-    RectF capR(ax, y + S(6.0f), rw, S(20.0f));
-    SolidBrush capB(Color(215, 168, 205, 255));
-    g.DrawString(cap, -1, g_fontSmall, capR, &sf, &capB);
-
-    if (g_result > 0 && !g_drawing) {
-        /* 中间大数字：学号（与姓名更均衡） */
-        SolidBrush nb(Color(255, 255, 255, 255));
-        RectF numR(ax, y + S(26.0f), rw, S(52.0f));
-        g.DrawString(IntToW(g_result).c_str(), -1, g_fontBig, numR, &sf, &nb);
-
-        /* 姓名：字号更大、更醒目 */
-        std::wstring nm = StudentName(g_result);
-        if (!nm.empty()) {
-            SolidBrush nbb(Color(235, 205, 228, 255));
-            RectF nmR(ax, y + S(80.0f), rw, S(28.0f));
-            g.DrawString(nm.c_str(), -1, g_fontName, nmR, &sf, &nbb);
-        }
-
-        /* 「该生回答错误」加权按钮（仅正常模式显示） */
-        if (!g_lotteryAnim && g_resultDate == g_curDate) {
-            float wx, wy, ww, wh; WrongBtnRect(wx, wy, ww, wh);
-            GraphicsPath wp; GetRoundRect(wp, RectF(wx, wy, ww, wh), S(10.0f));
-            SolidBrush wbb(g_pressWrong ? Color(255, 165, 45, 55)
-                                        : Color(225, 210, 70, 80));
-            g.FillPath(&wbb, &wp);
-            Pen wbp(Color(g_pressWrong ? 255 : 190, 255, 180, 180), S(1.0f));
-            g.DrawPath(&wbp, &wp);
-            SolidBrush wbt(Color(255, 225, 205, 255));
-            RectF wtr(wx, wy + (g_pressWrong ? S(1.0f) : 0.0f), ww, wh);
-            g.DrawString(L"× 答错加权", -1, g_fontTiny, wtr, &sf, &wbt);
-        } else if (!g_lotteryAnim) {
-            float wx, wy, ww, wh;
-            WrongBtnRect(wx, wy, ww, wh);
-            SolidBrush note(Color(215, 205, 205, 215));
-            g.DrawString(L"结果已跨日", -1, g_fontTiny, RectF(wx, wy, ww, wh), &sf, &note);
-        }
-    } else if (!g_drawing && g_result == 0) {
-        SolidBrush eb(Color(230, 255, 200, 200));
-        RectF er(ax, y + S(48.0f), rw, S(30.0f));
-        g.DrawString(L"无可抽学生 · 请检查名单和本科权重", -1, g_fontTiny, er, &sf, &eb);
-    }
 }
 
 /* ---------------------------------------------------------------------
@@ -929,43 +1186,117 @@ static bool AllocBuffers()
     return true;
 }
 
-static void InitLotteryParticles()
+static void SpawnLotteryCelebration()
 {
-    g_conf.clear(); g_bursts.clear();
-    srand((unsigned)time(0) ^ (unsigned)(g_result * 2654435761u));
-    for (int i = 0; i < 150; ++i) {
+    g_conf.clear();
+    g_bursts.clear();
+    srand((unsigned)GetTickCount() ^ (unsigned)(g_result * 2654435761u));
+
+    /* 160 片 3D 翻滚彩带：从舞台左右下角斜向上喷射，受空气阻力与重力缓慢飘落 */
+    static const BYTE kConfCols[][3] = {
+        {255, 212,  96}, /* 鎏金 */
+        {255, 108, 146}, /* 珊瑚粉 */
+        { 96, 206, 255}, /* 冰川蓝 */
+        {130, 245, 185}, /* 薄荷绿 */
+        {214, 152, 255}, /* 丁香紫 */
+        {255, 166,  86}  /* 琥珀橙 */
+    };
+    const float cw = (float)g_W, ch = (float)g_H;
+    for (int i = 0; i < 160; ++i) {
         Confetti c;
-        c.x  = (float)(rand() % (int)g_W);
-        c.y  = (float)(-rand() % (int)g_H);
-        c.vx = ((float)(rand() % 100) / 100.0f - 0.5f) * 90.0f;
-        c.vy = 120.0f + (float)(rand() % 180);
+        bool fromLeft = (i % 2 == 0);
+        c.x = fromLeft ? cw * (0.04f + 0.14f * ((float)(rand() % 100) / 100.0f))
+                       : cw * (0.82f + 0.14f * ((float)(rand() % 100) / 100.0f));
+        c.y = ch * (0.78f + 0.20f * ((float)(rand() % 100) / 100.0f));
+        float spd = (320.0f + (float)(rand() % 380)) * g_scale;
+        float angDeg = fromLeft ? (-32.0f - (float)(rand() % 46))
+                                : (-148.0f + (float)(rand() % 46));
+        float ang = angDeg * 0.01745329f;
+        c.vx = cosf(ang) * spd;
+        c.vy = sinf(ang) * spd;
         c.rot = (float)(rand() % 360);
-        c.vr = ((float)(rand() % 100) / 100.0f - 0.5f) * 360.0f;
-        c.s  = 0.7f + (float)(rand() % 60) / 100.0f;   /* 大小随机，看着更有层次 */
-        BYTE cols[][3] = { {255,90,120},{120,200,255},{255,210,90},{150,255,170},{220,150,255} };
-        int k = rand() % 5;
-        c.r = cols[k][0]; c.g = cols[k][1]; c.b = cols[k][2];
+        c.vr  = ((float)(rand() % 200) - 100.0f) * 3.8f;
+        c.flipPhase = (float)(rand() % 628) / 100.0f;
+        c.flipSpeed = 5.0f + (float)(rand() % 80) / 10.0f;
+        c.swayPhase = (float)(rand() % 628) / 100.0f;
+        c.s      = (0.65f + (float)(rand() % 65) / 100.0f) * g_scale;
+        c.aspect = 1.6f + (float)(rand() % 110) / 100.0f;
+        int k = rand() % 6;
+        c.r = kConfCols[k][0]; c.g = kConfCols[k][1]; c.b = kConfCols[k][2];
         g_conf.push_back(c);
     }
-    static const float bt[3] = { 1.0f, 1.9f, 2.8f };
-    BYTE fc[][3] = { {255,120,150},{130,210,255},{255,220,110} };
-    for (int i = 0; i < 3; ++i) {
+
+    /* 6 朵错峰绽放的放射拖尾烟花 */
+    static const float kBx[6] = { 0.18f, 0.82f, 0.24f, 0.78f, 0.15f, 0.85f };
+    static const float kBy[6] = { 0.25f, 0.24f, 0.62f, 0.60f, 0.42f, 0.40f };
+    static const float kBt[6] = { 0.00f, 0.16f, 0.55f, 0.78f, 1.35f, 1.65f };
+    static const BYTE  kFc[6][3] = {
+        {255, 214, 102}, {110, 214, 255}, {255, 118, 162},
+        {150, 250, 190}, {225, 160, 255}, {255, 178, 104}
+    };
+    for (int i = 0; i < 6; ++i) {
         Burst b;
-        b.x  = (float)(g_W * (0.25f + 0.5f * (float)(rand() % 100) / 100.0f));
-        b.y  = (float)(g_H * (0.22f + 0.30f * (float)(rand() % 100) / 100.0f));
-        b.t0 = bt[i];
-        b.r = fc[i][0]; b.g = fc[i][1]; b.b = fc[i][2];
+        b.x = cw * (kBx[i] + ((float)(rand() % 20) - 10.0f) * 0.004f);
+        b.y = ch * (kBy[i] + ((float)(rand() % 20) - 10.0f) * 0.004f);
+        b.t0 = LOTTERY_REVEAL + kBt[i];
+        b.maxR = ch * (0.20f + 0.07f * (float)(i % 3));
+        b.spokes = 18 + (i % 3) * 4;
+        b.r = kFc[i][0]; b.g = kFc[i][1]; b.b = kFc[i][2];
         g_bursts.push_back(b);
     }
 }
 
+static void InitLotteryParticles()
+{
+    g_conf.clear();
+    g_bursts.clear();
+    g_lotteryBurstDone = false;
+
+    /* 构造揭晓前的候选滚动序列（28 帧，末尾精准落在中奖学号） */
+    g_lotteryRoll.clear();
+    std::vector<int> pool = Data_DrawPool();
+    std::vector<int> eligible;
+    for (size_t i = 0; i < pool.size(); ++i) {
+        if (pool[i] > 0 && LotteryWeight(pool[i]) > 0.0) eligible.push_back(pool[i]);
+    }
+    if (eligible.empty() && g_result > 0) eligible.push_back(g_result);
+
+    srand((unsigned)GetTickCount() ^ (unsigned)(g_result * 2654435761u));
+    const int steps = 28;
+    int lastPicked = -1;
+    for (int i = 0; i < steps - 1; ++i) {
+        int pick = g_result;
+        if (!eligible.empty()) {
+            for (int tries = 0; tries < 6; ++tries) {
+                pick = eligible[rand() % eligible.size()];
+                if (eligible.size() == 1) break;
+                if (pick != lastPicked && (i < steps - 3 || pick != g_result)) break;
+            }
+        }
+        g_lotteryRoll.push_back(pick);
+        lastPicked = pick;
+    }
+    g_lotteryRoll.push_back(g_result);
+}
+
 static void UpdateLotteryParticles(float dt)
 {
+    const float t = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
+    if (!g_lotteryBurstDone && t >= LOTTERY_REVEAL) {
+        g_lotteryBurstDone = true;
+        SpawnLotteryCelebration();
+    }
+    const float drag = powf(0.24f, dt);   /* 空气阻力，让彩带先爆发再轻盈飘落 */
+    const float grav = 220.0f * g_scale;
     for (size_t i = 0; i < g_conf.size(); ++i) {
         Confetti &c = g_conf[i];
-        c.x += c.vx * dt; c.y += c.vy * dt; c.rot += c.vr * dt;
-        c.vy += 60.0f * dt;                       /* 轻微重力 */
-        if (c.y > g_H + 20) { c.y = -20; c.x = (float)(rand() % (int)g_W); }
+        c.vx *= drag;
+        c.vy = c.vy * powf(0.55f, dt) + grav * dt;
+        c.flipPhase += c.flipSpeed * dt;
+        c.swayPhase += 3.2f * dt;
+        c.x += (c.vx + sinf(c.swayPhase) * 28.0f * g_scale) * dt;
+        c.y += c.vy * dt;
+        c.rot += c.vr * dt;
     }
 }
 
@@ -976,23 +1307,14 @@ static void EnterLottery()
     g_winYSave = g_winY;
     g_W = S(BIG_W); g_H = S(BIG_H);
     AllocBuffers();
-    int nx = g_winX - (g_W - S((float)L_W)) / 2;
-    int ny = g_winY - (g_H - S((float)L_HWIN)) / 2;
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (nx < vx) nx = vx; if (ny < vy) ny = vy;
-    if (nx + g_W > vx + vw) nx = vx + vw - g_W;
-    if (ny + g_H > vy + vh) ny = vy + vh - g_H;
-    /* Render() 用 g_winX/g_winY 作为 UpdateLayeredWindow 的目标位置，
-       必须同步写回，否则大窗会被画到浮窗原位、半个露出屏幕外。 */
-    g_winX = nx;
-    g_winY = ny;
+    const RECT work = WorkAreaAt(BallScreenPoint());
+    g_winX = work.left + (work.right - work.left - g_W) / 2;
+    g_winY = work.top + (work.bottom - work.top - g_H) / 2;
     SetWindowPos(g_hwnd, HWND_TOPMOST, g_winX, g_winY, g_W, g_H,
                  SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     g_lotteryAnim = 1;
     g_lotteryStart = GetTickCount();
+    g_winAlpha = 0;
     InitLotteryParticles();
 }
 
@@ -1000,6 +1322,7 @@ static void ExitLottery()
 {
     g_lotteryAnim = 0;
     g_big = false;
+    g_winAlpha = 255;
     g_W = S((float)L_W); g_H = S((float)L_HWIN);
     AllocBuffers();
     g_winX = g_winXSave;
@@ -1026,219 +1349,448 @@ static void DrawLottery(Graphics &g)
 {
     const float t  = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
     const float cw = (float)g_W, ch = (float)g_H;
-    const float cx = cw * 0.5f;
+    const float cx = cw * 0.5f, cyCenter = ch * 0.49f;
 
-    /* ---------- 1. 舞台：深靛蓝渐变 + 顶部聚光 + 细描边 ---------- */
+    /* 整体窗体淡入淡出（硬件合成级顺滑） */
+    float winFade = 1.0f;
+    if (t < 0.22f) winFade = (float)easeOut(Clamp01(t / 0.22f));
+    else if (t > LOTTERY_SEC - 0.35f) winFade = Clamp01((LOTTERY_SEC - t) / 0.35f);
+    g_winAlpha = (BYTE)(int)(255.0f * winFade);
+
+    const bool revealed = (t >= LOTTERY_REVEAL);
+    const float rt = revealed ? (t - LOTTERY_REVEAL) : 0.0f;
+
+    /* ---------- 1. 深空舞台 + 边缘环境光 + 鎏金双边框 ---------- */
+    const float pad = S(10.0f);
+    RectF card(pad, pad, cw - pad * 2.0f, ch - pad * 2.0f);
     GraphicsPath stage;
+    GetRoundRect(stage, card, S(24.0f));
+
+    /* 外阴影 */
     {
-        RectF bg(0.0f, 0.0f, cw, ch);
-        GetRoundRect(stage, bg, S(26.0f));
-        LinearGradientBrush lgb(PointF(0, 0), PointF(0, ch),
-                                Color(255, 30, 36, 72), Color(255, 11, 13, 30));
-        g.FillPath(&lgb, &stage);
-
-        GraphicsPath glow;
-        glow.AddEllipse(cx - cw * 0.62f, -ch * 0.42f, cw * 1.24f, ch * 1.02f);
-        PathGradientBrush gb(&glow);
-        gb.SetCenterColor(Color(72, 120, 165, 255));
-        Color se[] = { Color(0, 120, 165, 255) };
+        RectF sh = card;
+        sh.Inflate(S(7.0f), S(7.0f));
+        sh.Offset(0.0f, S(3.0f));
+        GraphicsPath sp;
+        GetRoundRect(sp, sh, S(30.0f));
+        PathGradientBrush spb(&sp);
+        spb.SetCenterColor(Color(140, 2, 4, 14));
+        Color se[] = { Color(0, 2, 4, 14) };
         int n = 1;
-        gb.SetSurroundColors(se, &n);
-        g.SetClip(&stage);
-        g.FillPath(&gb, &glow);
-        g.ResetClip();
-
-        Pen bd(Color(80, 160, 195, 255), S(1.4f));
-        g.DrawPath(&bd, &stage);
+        spb.SetSurroundColors(se, &n);
+        g.FillPath(&spb, &sp);
     }
 
-    /* ---------- 2. 背景光斑：缓慢上浮 ---------- */
-    for (int i = 0; i < 8; ++i) {
-        float ph = i * 1.37f;
-        float bx = cw * (0.08f + 0.118f * i) + sinf(t * 0.7f + ph) * S(10.0f);
-        float by = ch * 1.08f - fmodf(t * S(16.0f) + ph * ch * 0.16f, ch * 1.18f);
-        float br = S(15.0f) + (float)(i % 3) * S(9.0f);
-        GraphicsPath bp;
-        bp.AddEllipse(bx - br, by - br * 0.85f, br * 2.0f, br * 1.7f);
-        PathGradientBrush bgb(&bp);
-        bgb.SetCenterColor(Color(26, 130, 175, 255));
-        Color bs[] = { Color(0, 130, 175, 255) };
-        int nb = 1;
-        bgb.SetSurroundColors(bs, &nb);
-        g.FillPath(&bgb, &bp);
+    /* 深海靛蓝底色 */
+    {
+        LinearGradientBrush lgb(PointF(card.X, card.Y), PointF(card.X, card.GetBottom()),
+                                Color(252, 22, 28, 62), Color(252, 10, 12, 28));
+        g.FillPath(&lgb, &stage);
     }
 
-    /* ---------- 3. 彩屑 ---------- */
-    for (size_t i = 0; i < g_conf.size(); ++i) {
-        const Confetti &c = g_conf[i];
-        SolidBrush cb(Color(210, c.r, c.g, c.b));
-        GraphicsState s = g.Save();
-        g.TranslateTransform(c.x, c.y);
-        g.RotateTransform(c.rot);
-        g.FillRectangle(&cb, -4.0f * c.s, -9.0f * c.s, 8.0f * c.s, 18.0f * c.s);
-        g.Restore(s);
+    /* 舞台内部全部裁切在圆角卡片内 */
+    g.SetClip(&stage);
+
+    /* 顶暖金 + 底冷蓝 双氛围晕光 */
+    {
+        GraphicsPath g1;
+        g1.AddEllipse(cx - cw * 0.55f, -ch * 0.35f, cw * 1.10f, ch * 0.85f);
+        PathGradientBrush b1(&g1);
+        int a1 = revealed ? (int)(58.0f + 26.0f * (1.0f - Clamp01(rt / 1.2f))) : 42;
+        b1.SetCenterColor(Color(a1, 255, 206, 118));
+        Color s1[] = { Color(0, 255, 206, 118) };
+        int n = 1;
+        b1.SetSurroundColors(s1, &n);
+        g.FillPath(&b1, &g1);
+
+        GraphicsPath g2;
+        g2.AddEllipse(cx - cw * 0.60f, ch * 0.52f, cw * 1.20f, ch * 0.80f);
+        PathGradientBrush b2(&g2);
+        b2.SetCenterColor(Color(52, 74, 138, 255));
+        Color s2[] = { Color(0, 74, 138, 255) };
+        b2.SetSurroundColors(s2, &n);
+        g.FillPath(&b2, &g2);
     }
 
-    /* ---------- 4. 烟花：光晕 + 亮核 ---------- */
-    for (size_t i = 0; i < g_bursts.size(); ++i) {
-        const Burst &b = g_bursts[i];
-        float age = t - b.t0;
-        if (age < 0.0f || age > 1.4f) continue;
-        float p = age / 1.4f;
-        int N = 22;
-        for (int k = 0; k < N; ++k) {
-            float ang = (float)k / N * 6.2831853f;
-            float rad = easeOut(p) * ch * 0.30f;
-            float px = b.x + cosf(ang) * rad;
-            float py = b.y + sinf(ang) * rad;
-            int a = (int)(210.0f * (1.0f - p));
-            SolidBrush halo(Color(a / 4, b.r, b.g, b.b));
-            g.FillEllipse(&halo, px - 7.0f, py - 7.0f, 14.0f, 14.0f);
-            SolidBrush fb(Color(a, b.r, b.g, b.b));
-            g.FillEllipse(&fb, px - 2.2f, py - 2.2f, 4.4f, 4.4f);
+    /* ---------- 2. 旋转聚光放射束（Sunburst） ---------- */
+    {
+        const int rays = 12;
+        const float rayR = cw * 0.72f;
+        const float baseRot = t * (revealed ? 0.24f : 0.75f);
+        const float rayAlpha = revealed ? (22.0f + 34.0f * Clamp01(rt / 0.35f) * (0.70f + 0.30f * sinf(rt * 2.5f)))
+                                        : (10.0f + 12.0f * Clamp01(t / LOTTERY_REVEAL));
+        for (int i = 0; i < rays; ++i) {
+            float a0 = baseRot + (float)i * (6.2831853f / rays);
+            float a1 = a0 + 0.19f;
+            PointF tri[3] = {
+                PointF(cx, cyCenter),
+                PointF(cx + cosf(a0) * rayR, cyCenter + sinf(a0) * rayR),
+                PointF(cx + cosf(a1) * rayR, cyCenter + sinf(a1) * rayR)
+            };
+            LinearGradientBrush rb(PointF(cx, cyCenter),
+                                   PointF(cx + cosf((a0 + a1) * 0.5f) * rayR * 0.75f,
+                                          cyCenter + sinf((a0 + a1) * 0.5f) * rayR * 0.75f),
+                                   Color((int)rayAlpha, 255, 224, 148),
+                                   Color(0, 255, 224, 148));
+            g.FillPolygon(&rb, tri, 3);
         }
     }
 
-    /* ---------- 5. 扭蛋球 ---------- */
-    const float R     = cw * 0.132f;
-    float openP       = Clamp01((t - 0.55f) / 0.45f);          /* 0=未开 1=全开 */
-    float fade        = 1.0f - openP * 0.85f;                  /* 开盖后淡出，给号码让位 */
-    int   A           = (int)(255.0f * fade);
-    float bob         = sinf(t * 2.8f) * S(3.0f);
-    float shake       = (openP <= 0.0f) ? sinf(t * 42.0f) * S(3.0f) * Clamp01(1.0f - t / 0.55f) : 0.0f;
-    float cy          = ch * 0.47f + bob - easeOut(openP) * ch * 0.10f;
-    float ccx         = cx + shake;
-    float sep         = easeOut(openP) * R * 1.35f;            /* 两半球分离距离 */
+    /* 细腻星尘微粒 */
+    for (int i = 0; i < 18; ++i) {
+        float ph = i * 1.91f;
+        float sx = card.X + card.Width * fmodf(0.07f + 0.173f * i + 0.03f * sinf(t * 0.6f + ph), 0.92f);
+        float sy = card.GetBottom() - fmodf(t * S(18.0f + (float)(i % 4) * 5.0f) + ph * ch * 0.19f, card.Height);
+        float sr = S(1.4f + (float)(i % 3) * 0.8f);
+        int sa = (int)(65.0f + 55.0f * sinf(t * 3.1f + ph));
+        SolidBrush sb(Color(sa, 255, 236, 188));
+        g.FillEllipse(&sb, sx - sr, sy - sr, sr * 2.0f, sr * 2.0f);
+    }
 
-    /* 球下柔和投影 */
+    /* ---------- 3. 揭晓瞬间：双层冲击波 + 中心光晕爆发 ---------- */
+    if (revealed && rt < 1.1f) {
+        float p1 = Clamp01(rt / 0.75f);
+        float r1 = S(36.0f) + (float)easeOut(p1) * cw * 0.44f;
+        Pen ring1(Color((int)(210.0f * (1.0f - p1)), 255, 224, 138), S(3.2f * (1.0f - p1 * 0.6f)));
+        g.DrawEllipse(&ring1, cx - r1, cyCenter - r1, r1 * 2.0f, r1 * 2.0f);
+
+        if (rt > 0.08f) {
+            float p2 = Clamp01((rt - 0.08f) / 0.85f);
+            float r2 = S(24.0f) + (float)easeOut(p2) * cw * 0.36f;
+            Pen ring2(Color((int)(160.0f * (1.0f - p2)), 125, 210, 255), S(2.0f * (1.0f - p2 * 0.5f)));
+            g.DrawEllipse(&ring2, cx - r2, cyCenter - r2, r2 * 2.0f, r2 * 2.0f);
+        }
+
+        if (rt < 0.48f) {
+            float fp = rt / 0.48f;
+            float fr = S(160.0f) * (0.45f + 0.85f * (float)easeOut(fp));
+            GraphicsPath fl;
+            fl.AddEllipse(cx - fr, cyCenter - fr, fr * 2.0f, fr * 2.0f);
+            PathGradientBrush fb(&fl);
+            fb.SetCenterColor(Color((int)(195.0f * (1.0f - fp)), 255, 246, 215));
+            Color fs[] = { Color(0, 255, 246, 215) };
+            int nf = 1;
+            fb.SetSurroundColors(fs, &nf);
+            g.FillPath(&fb, &fl);
+        }
+    }
+
+    /* ---------- 4. 放射拖尾烟花（带重力下坠 + 亮核闪烁） ---------- */
+    for (size_t i = 0; i < g_bursts.size(); ++i) {
+        const Burst &b = g_bursts[i];
+        float age = t - b.t0;
+        if (age < 0.0f || age > 1.35f) continue;
+        float p = age / 1.35f;
+        float rad = (float)easeOut(p) * b.maxR;
+        float tailRad = (float)easeOut(Clamp01(p - 0.14f)) * b.maxR;
+        float drop = p * p * S(26.0f);
+        float tailDrop = Clamp01(p - 0.14f) * Clamp01(p - 0.14f) * S(26.0f);
+        int a = (int)(230.0f * powf(1.0f - p, 1.35f));
+
+        for (int k = 0; k < b.spokes; ++k) {
+            float ang = (float)k / (float)b.spokes * 6.2831853f + (float)(i % 2) * 0.15f;
+            float x1 = b.x + cosf(ang) * rad;
+            float y1 = b.y + sinf(ang) * rad + drop;
+            float x0 = b.x + cosf(ang) * tailRad;
+            float y0 = b.y + sinf(ang) * tailRad + tailDrop;
+
+            Pen trail(Color(a * 3 / 4, b.r, b.g, b.b), S(1.8f));
+            trail.SetStartCap(LineCapRound);
+            trail.SetEndCap(LineCapRound);
+            g.DrawLine(&trail, x0, y0, x1, y1);
+
+            SolidBrush core(Color(a, 255, 250, 235));
+            float dr = S(2.1f * (1.0f - p * 0.4f));
+            g.FillEllipse(&core, x1 - dr, y1 - dr, dr * 2.0f, dr * 2.0f);
+        }
+    }
+
+    /* ---------- 5. 3D 翻滚彩带 ---------- */
+    for (size_t i = 0; i < g_conf.size(); ++i) {
+        const Confetti &c = g_conf[i];
+        if (c.y > ch + S(24.0f)) continue;
+        float wScale = 0.20f + 0.80f * fabsf(cosf(c.flipPhase));
+        float rw = 4.2f * c.s * wScale;
+        float rh = 4.2f * c.s * c.aspect;
+        int alpha = (t > LOTTERY_SEC - 0.8f) ? (int)(225.0f * Clamp01((LOTTERY_SEC - t) / 0.8f)) : 225;
+        SolidBrush cb(Color(alpha, c.r, c.g, c.b));
+        GraphicsState s = g.Save();
+        g.TranslateTransform(c.x, c.y);
+        g.RotateTransform(c.rot);
+        g.FillRectangle(&cb, -rw * 0.5f, -rh * 0.5f, rw, rh);
+        g.Restore(s);
+    }
+
+    /* ---------- 6. 顶部「幸运抽奖」徽章 ---------- */
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+    sf.SetFormatFlags(StringFormatFlagsNoWrap);
+    sf.SetTrimming(StringTrimmingEllipsisCharacter);
+
     {
-        GraphicsPath shp;
-        shp.AddEllipse(ccx - R * 0.95f, cy + R * 0.90f, R * 1.9f, R * 0.42f);
-        PathGradientBrush shb(&shp);
-        shb.SetCenterColor(Color((int)(110.0f * fade), 4, 6, 16));
-        Color ss[] = { Color(0, 4, 6, 16) };
-        int ns = 1;
-        shb.SetSurroundColors(ss, &ns);
-        g.FillPath(&shb, &shp);
+        float pw = S(178.0f), ph = S(28.0f);
+        RectF hr(cx - pw * 0.5f, card.Y + S(18.0f), pw, ph);
+        GraphicsPath hp;
+        GetRoundRect(hp, hr, ph * 0.5f);
+        SolidBrush hbg(Color(115, 255, 214, 128));
+        g.FillPath(&hbg, &hp);
+        Pen hbd(Color(185, 255, 226, 152), S(1.1f));
+        g.DrawPath(&hbd, &hp);
+        SolidBrush ht(Color(255, 255, 244, 214));
+        std::wstring title = (g_batchResults.size() >= 2)
+                             ? (L"✦ 幸运抽奖 · " + IntToW((int)g_batchResults.size()) + L" 名 ✦")
+                             : std::wstring(L"✦  幸 运 抽 奖  ✦");
+        g.DrawString(title.c_str(), -1, g_fontSmall, hr, &sf, &ht);
     }
 
-    /* 开盖光缝 */
-    if (openP > 0.0f && openP < 0.75f) {
-        float fp = openP / 0.75f;
-        float fr = R * (0.5f + 2.6f * easeOut(fp));
-        GraphicsPath fgp;
-        fgp.AddEllipse(ccx - fr, cy - fr * 0.55f, fr * 2.0f, fr * 1.1f);
-        PathGradientBrush fgb(&fgp);
-        fgb.SetCenterColor(Color((int)(200.0f * (1.0f - fp)), 255, 240, 205));
-        Color fs[] = { Color(0, 255, 240, 205) };
-        int nf = 1;
-        fgb.SetSurroundColors(fs, &nf);
-        g.FillPath(&fgb, &fgp);
-    }
+    /* ---------- 7. 中央舞台：悬念减速滚动 → 锁定揭晓 ---------- */
+    if (!revealed) {
+        /* 阶段一：高速滚动减速（模拟抽奖机逐格刹车） */
+        const float p = Clamp01(t / LOTTERY_REVEAL);
+        const float eased = 1.0f - powf(1.0f - p, 3.0f);
+        const int totalSteps = (int)g_lotteryRoll.size();
+        int idx = (totalSteps > 1) ? (int)(eased * (float)(totalSteps - 1)) : 0;
+        if (idx >= totalSteps - 1 && totalSteps > 1) idx = totalSteps - 2;
+        const int shownSid = (totalSteps > 0) ? g_lotteryRoll[idx] : g_result;
 
-    /* 下半球 */
-    {
-        GraphicsPath bp;
-        bp.AddArc(ccx - R, cy - R + sep * 0.55f, R * 2.0f, R * 2.0f, 0.0f, 180.0f);
-        bp.CloseFigure();
-        LinearGradientBrush bgb(PointF(ccx, cy), PointF(ccx, cy + R + sep * 0.55f),
-                                Color(A, 132, 172, 255), Color(A, 52, 92, 214));
-        g.FillPath(&bgb, &bp);
-        Pen rim(AlphaC(Color(255, 255, 255, 255), (int)(A * 0.45f)), S(1.2f));
-        g.DrawPath(&rim, &bp);
-    }
+        /* 双轨道能量环 */
+        const float ringR = S(96.0f);
+        RectF rr(cx - ringR, cyCenter - ringR, ringR * 2.0f, ringR * 2.0f);
+        GraphicsPath orbBg;
+        orbBg.AddEllipse(rr);
+        PathGradientBrush ob(&orbBg);
+        ob.SetCenterColor(Color(135, 38, 52, 108));
+        Color ose[] = { Color(25, 22, 32, 72) };
+        int on = 1;
+        ob.SetSurroundColors(ose, &on);
+        g.FillPath(&ob, &orbBg);
 
-    /* 上半球（开盖：上移 + 倾斜） */
-    {
-        float ty   = cy - sep * 1.15f;
-        float tilt = -openP * 14.0f;
-        GraphicsState st = g.Save();
-        g.TranslateTransform(ccx, ty);
-        g.RotateTransform(tilt);
-        g.TranslateTransform(-ccx, -ty);
+        Pen track(Color(65, 160, 195, 255), S(2.0f));
+        g.DrawEllipse(&track, rr);
 
-        GraphicsPath tp;
-        tp.AddArc(ccx - R, ty - R, R * 2.0f, R * 2.0f, 180.0f, 180.0f);
-        tp.CloseFigure();
-        LinearGradientBrush tbg(PointF(ccx, ty - R), PointF(ccx, ty),
-                                Color(A, 255, 158, 176), Color(A, 232, 86, 122));
-        g.FillPath(&tbg, &tp);
-        Pen rimp(AlphaC(Color(255, 255, 255, 255), (int)(A * 0.50f)), S(1.2f));
-        g.DrawPath(&rimp, &tp);
-        SolidBrush hl(Color((int)(A * 0.30f), 255, 255, 255));
-        g.FillEllipse(&hl, ccx - R * 0.58f, ty - R * 0.72f, R * 0.62f, R * 0.34f);
+        /* 充能进度弧（鎏金） */
+        Pen charge(Color(230, 255, 214, 118), S(4.2f));
+        charge.SetStartCap(LineCapRound);
+        charge.SetEndCap(LineCapRound);
+        g.DrawArc(&charge, rr, -90.0f, 360.0f * p);
 
-        g.Restore(st);
-    }
+        /* 外圈逆向高速光弧 */
+        const float outR = ringR + S(12.0f);
+        RectF orr(cx - outR, cyCenter - outR, outR * 2.0f, outR * 2.0f);
+        Pen arc1(Color(190, 115, 210, 255), S(2.4f));
+        arc1.SetStartCap(LineCapRound);
+        arc1.SetEndCap(LineCapRound);
+        float spinDeg = t * (480.0f - 220.0f * p);
+        g.DrawArc(&arc1, orr, spinDeg, 78.0f);
+        g.DrawArc(&arc1, orr, spinDeg + 180.0f, 78.0f);
 
-    /* 接缝金环（未开盖时） */
-    if (openP < 0.40f) {
-        int a2 = (int)(230.0f * (1.0f - openP / 0.40f));
-        GraphicsPath seal;
-        seal.AddEllipse(ccx - R, cy - (float)S(5.0f), R * 2.0f, (float)S(10.0f));
-        LinearGradientBrush sgb(PointF(ccx - R, 0.0f), PointF(ccx + R, 0.0f),
-                                Color(a2, 255, 226, 158), Color(a2, 198, 146, 56));
-        g.FillPath(&sgb, &seal);
-    }
+        /* 滚动中的学号 + 姓名 */
+        if (shownSid > 0) {
+            SolidBrush nb(Color(240, 245, 250, 255));
+            RectF nr(cx - S(140.0f), cyCenter - S(48.0f), S(280.0f), S(68.0f));
+            g.DrawString(IntToW(shownSid).c_str(), -1, g_fontGiant, nr, &sf, &nb);
 
-    /* ---------- 6. 结果：号码弹入 → 姓名 → 徽标 ---------- */
-    if (t > 0.62f && g_result > 0) {
-        float rp = Clamp01((t - 0.62f) / 0.42f);
+            std::wstring nm = StudentName(shownSid);
+            if (!nm.empty()) {
+                SolidBrush nmb(Color(195, 200, 222, 255));
+                g.DrawString(nm.c_str(), -1, g_fontName,
+                             RectF(cx - S(140.0f), cyCenter + S(26.0f), S(280.0f), S(34.0f)), &sf, &nmb);
+            }
+        }
+
+        SolidBrush hint(Color(180, 185, 210, 245));
+        std::wstring waitTxt = (g_batchResults.size() >= 2)
+                               ? (L"正在抽取 " + IntToW((int)g_batchResults.size()) + L" 位幸运儿…")
+                               : std::wstring(L"正在随机抽取中…");
+        g.DrawString(waitTxt.c_str(), -1, g_fontSmall,
+                     RectF(card.X, card.GetBottom() - S(48.0f), card.Width, S(24.0f)), &sf, &hint);
+    } else if (g_batchResults.size() >= 2) {
+        /* 阶段二（多人连抽）：多卡片阶梯弹入展示所有中奖者 */
+        const int total = (int)g_batchResults.size();
+        const int cols = (total <= 4) ? 2 : (total <= 6 ? 3 : 2);
+        const int rows = (total + cols - 1) / cols;
+        const float areaX = card.X + S(32.0f);
+        const float areaY = card.Y + S(64.0f);
+        const float areaW = card.Width - S(64.0f);
+        const float areaH = card.Height - S(156.0f);
+        const float gapX = S(14.0f), gapY = S(12.0f);
+        const float cellW = (areaW - gapX * (float)(cols - 1)) / (float)cols;
+        const float cellH = (areaH - gapY * (float)(rows - 1)) / (float)rows;
+
+        for (int i = 0; i < total; ++i) {
+            const float delay = 0.06f * (float)i;
+            const float rp = Clamp01((rt - delay) / 0.34f);
+            if (rp <= 0.0f) continue;
+            float sc = EaseOutBack(rp);
+            if (sc > 1.12f) sc = 1.12f;
+
+            const int row = i / cols;
+            const int col = i % cols;
+            const int rowCount = (row == rows - 1 && total % cols != 0) ? (total % cols) : cols;
+            const float rowW = (float)rowCount * cellW + (float)(rowCount - 1) * gapX;
+            const float startX = cx - rowW * 0.5f;
+            const float bx = startX + (float)col * (cellW + gapX);
+            const float by = areaY + (float)row * (cellH + gapY);
+            const float bcx = bx + cellW * 0.5f, bcy = by + cellH * 0.5f;
+
+            GraphicsState st = g.Save();
+            g.TranslateTransform(bcx, bcy);
+            g.ScaleTransform(sc, sc);
+            g.TranslateTransform(-bcx, -bcy);
+
+            RectF cr(bx, by, cellW, cellH);
+            GraphicsPath cp;
+            GetRoundRect(cp, cr, S(14.0f));
+            LinearGradientBrush cbg(PointF(bx, by), PointF(bx, by + cellH),
+                                    Color((int)(195.0f * rp), 34, 42, 86),
+                                    Color((int)(205.0f * rp), 18, 22, 52));
+            g.FillPath(&cbg, &cp);
+            Pen cbd(Color((int)(190.0f * rp), 255, 218, 138), S(1.3f));
+            g.DrawPath(&cbd, &cp);
+
+            const int sid = g_batchResults[i].sid;
+            const std::wstring nm = StudentName(sid);
+            if (rows <= 3 && !nm.empty()) {
+                SolidBrush nb(Color((int)(255.0f * rp), 255, 236, 178));
+                g.DrawString(IntToW(sid).c_str(), -1, (total <= 4) ? g_fontBig : g_fontDualNum,
+                             RectF(bx, by + cellH * 0.08f, cellW, cellH * 0.50f), &sf, &nb);
+                SolidBrush nmb(Color((int)(245.0f * rp), 255, 248, 235));
+                g.DrawString(nm.c_str(), -1, (total <= 4) ? g_fontName : g_fontDualName,
+                             RectF(bx + S(6.0f), by + cellH * 0.56f, cellW - S(12.0f), cellH * 0.36f), &sf, &nmb);
+            } else {
+                std::wstring line = nm.empty() ? IntToW(sid) : (IntToW(sid) + L"  " + nm);
+                SolidBrush nb(Color((int)(255.0f * rp), 255, 242, 204));
+                g.DrawString(line.c_str(), -1, (rows <= 3) ? g_fontName : g_fontDualName,
+                             RectF(bx + S(8.0f), by, cellW - S(16.0f), cellH), &sf, &nb);
+            }
+            g.Restore(st);
+        }
+
+        const float bp2 = Clamp01((rt - 0.25f) / 0.30f);
+        if (bp2 > 0.0f) {
+            float bw = S(246.0f), bh = S(32.0f);
+            RectF br2(cx - bw * 0.5f, card.GetBottom() - S(72.0f), bw, bh);
+            GraphicsPath bpath;
+            GetRoundRect(bpath, br2, bh * 0.5f);
+            LinearGradientBrush bgb2(PointF(br2.X, br2.Y), PointF(br2.GetRight(), br2.Y),
+                                     Color((int)(95.0f * bp2), 255, 204, 102),
+                                     Color((int)(95.0f * bp2), 255, 138, 118));
+            g.FillPath(&bgb2, &bpath);
+            Pen bpen(Color((int)(215.0f * bp2), 255, 224, 152), S(1.1f));
+            g.DrawPath(&bpen, &bpath);
+            SolidBrush btb(Color((int)(250.0f * bp2), 255, 244, 218));
+            g.DrawString(L"★  恭 喜 以 上 同 学  ★", -1, g_fontSmall, br2, &sf, &btb);
+        }
+
+        if (rt > 0.55f) {
+            float hp = Clamp01((rt - 0.55f) / 0.40f);
+            SolidBrush hint(Color((int)(125.0f * hp), 185, 200, 232));
+            g.DrawString(L"点击卡片任意处可提前关闭", -1, g_fontTiny,
+                         RectF(card.X, card.GetBottom() - S(30.0f), card.Width, S(18.0f)), &sf, &hint);
+        }
+    } else if (g_result > 0) {
+        /* 阶段二：中奖号码弹入 + 鎏金高光 + 磨砂铭牌 */
+        const float rp = Clamp01(rt / 0.42f);
         float sc = EaseOutBack(rp);
-        if (sc > 1.25f) sc = 1.25f;
-        float numY = ch * 0.47f;
+        if (sc > 1.20f) sc = 1.20f;
+        const float numY = ch * 0.44f;
 
-        StringFormat sf;
-        sf.SetAlignment(StringAlignmentCenter);
-        sf.SetLineAlignment(StringAlignmentCenter);
+        /* 呼吸光圈背景 */
+        {
+            const float auraR = S(112.0f) * (0.96f + 0.04f * sinf(rt * 3.2f));
+            GraphicsPath ap;
+            ap.AddEllipse(cx - auraR, numY - auraR * 0.85f, auraR * 2.0f, auraR * 1.70f);
+            PathGradientBrush ab(&ap);
+            ab.SetCenterColor(Color((int)(85.0f * rp), 255, 208, 112));
+            Color ase[] = { Color(0, 255, 208, 112) };
+            int an = 1;
+            ab.SetSurroundColors(ase, &an);
+            g.FillPath(&ab, &ap);
+        }
 
+        const std::wstring sidStr = IntToW(g_result);
         GraphicsState st = g.Save();
         g.TranslateTransform(cx, numY);
         g.ScaleTransform(sc, sc);
         g.TranslateTransform(-cx, -numY);
 
-        SolidBrush halo(Color((int)(120.0f * rp), 150, 200, 255));
-        RectF haloR(cx - cw * 0.45f, numY - ch * 0.165f, cw * 0.9f, ch * 0.33f);
-        g.DrawString(IntToW(g_result).c_str(), -1, g_fontGiantGlow, haloR, &sf, &halo);
-        SolidBrush nb(Color(255, 255, 255, 255));
-        RectF numR(cx - cw * 0.45f, numY - ch * 0.14f, cw * 0.9f, ch * 0.28f);
-        g.DrawString(IntToW(g_result).c_str(), -1, g_fontGiant, numR, &sf, &nb);
+        /* 柔光外晕 */
+        SolidBrush halo(Color((int)(110.0f * rp), 255, 204, 108));
+        RectF haloR(cx - cw * 0.42f, numY - ch * 0.165f, cw * 0.84f, ch * 0.33f);
+        g.DrawString(sidStr.c_str(), -1, g_fontGiantGlow, haloR, &sf, &halo);
+
+        /* 立体投影 */
+        SolidBrush shb(Color((int)(150.0f * rp), 6, 8, 22));
+        RectF shR(cx - cw * 0.42f, numY - ch * 0.14f + S(4.0f), cw * 0.84f, ch * 0.28f);
+        g.DrawString(sidStr.c_str(), -1, g_fontGiant, shR, &sf, &shb);
+
+        /* 纯白到香槟金渐变数字 */
+        RectF numR(cx - cw * 0.42f, numY - ch * 0.14f, cw * 0.84f, ch * 0.28f);
+        LinearGradientBrush nb(PointF(cx, numR.Y + S(12.0f)), PointF(cx, numR.GetBottom() - S(12.0f)),
+                               Color(255, 255, 255, 255), Color(255, 255, 224, 152));
+        g.DrawString(sidStr.c_str(), -1, g_fontGiant, numR, &sf, &nb);
         g.Restore(st);
 
-        float np = Clamp01((t - 0.80f) / 0.35f);
-        std::wstring nm = StudentName(g_result);
+        /* 姓名磨砂铭牌（平滑上浮入场） */
+        const float np = Clamp01((rt - 0.14f) / 0.32f);
+        const std::wstring nm = StudentName(g_result);
         if (np > 0.0f && !nm.empty()) {
-            SolidBrush nmb(Color((int)(240.0f * np), 255, 226, 180));
-            RectF nmR(0.0f, ch * 0.615f, cw, ch * 0.10f);
-            g.DrawString(nm.c_str(), -1, g_fontName, nmR, &sf, &nmb);
+            const float slide = (1.0f - (float)easeOut(np)) * S(16.0f);
+            const float plateW = S(260.0f), plateH = S(44.0f);
+            RectF pr(cx - plateW * 0.5f, ch * 0.605f + slide, plateW, plateH);
+            GraphicsPath pp;
+            GetRoundRect(pp, pr, plateH * 0.5f);
+            SolidBrush pbg(Color((int)(115.0f * np), 18, 24, 52));
+            g.FillPath(&pbg, &pp);
+            Pen pbd(Color((int)(155.0f * np), 255, 218, 142), S(1.2f));
+            g.DrawPath(&pbd, &pp);
+
+            SolidBrush nmb(Color((int)(255.0f * np), 255, 240, 206));
+            g.DrawString(nm.c_str(), -1, g_fontName, pr, &sf, &nmb);
         }
 
-        float bp2 = Clamp01((t - 0.95f) / 0.30f);
+        /* 底部祝贺徽章 */
+        const float bp2 = Clamp01((rt - 0.28f) / 0.30f);
         if (bp2 > 0.0f) {
-            float bw = cw * 0.40f, bh = S(36.0f);
-            RectF br2(cx - bw / 2.0f, ch * 0.755f, bw, bh);
+            float bw = S(214.0f), bh = S(32.0f);
+            RectF br2(cx - bw * 0.5f, ch * 0.745f, bw, bh);
             GraphicsPath bpath;
-            GetRoundRect(bpath, br2, bh / 2.0f);
-            LinearGradientBrush bgb2(PointF(0.0f, br2.Y), PointF(0.0f, br2.Y + bh),
-                                     Color((int)(70.0f * bp2), 255, 214, 140),
-                                     Color((int)(28.0f * bp2), 255, 214, 140));
+            GetRoundRect(bpath, br2, bh * 0.5f);
+            LinearGradientBrush bgb2(PointF(br2.X, br2.Y), PointF(br2.GetRight(), br2.Y),
+                                     Color((int)(95.0f * bp2), 255, 204, 102),
+                                     Color((int)(95.0f * bp2), 255, 138, 118));
             g.FillPath(&bgb2, &bpath);
-            Pen bpen(Color((int)(205.0f * bp2), 255, 220, 150), S(1.2f));
+            Pen bpen(Color((int)(215.0f * bp2), 255, 224, 152), S(1.1f));
             g.DrawPath(&bpen, &bpath);
-            SolidBrush btb(Color((int)(240.0f * bp2), 255, 236, 200));
-            g.DrawString(L"★  抽 中 啦  ★", -1, g_fontSmall, br2, &sf, &btb);
+            SolidBrush btb(Color((int)(250.0f * bp2), 255, 244, 218));
+            g.DrawString(L"★  恭 喜 抽 中  ★", -1, g_fontSmall, br2, &sf, &btb);
+        }
+
+        /* 揭晓后轻提示：支持点击卡片提前关闭 */
+        if (rt > 0.55f) {
+            float hp = Clamp01((rt - 0.55f) / 0.40f);
+            SolidBrush hint(Color((int)(125.0f * hp), 185, 200, 232));
+            g.DrawString(L"点击卡片任意处可提前关闭", -1, g_fontTiny,
+                         RectF(card.X, card.GetBottom() - S(30.0f), card.Width, S(18.0f)), &sf, &hint);
         }
     }
 
-    /* ---------- 7. 顶部科目信息 ---------- */
+    g.ResetClip();
+
+    /* 舞台外框鎏金高光描边 */
     {
-        StringFormat sf;
-        sf.SetAlignment(StringAlignmentCenter);
-        sf.SetLineAlignment(StringAlignmentCenter);
-        const std::wstring top = g_resultCaption + L" · 抽奖";
-        SolidBrush tb(Color(175, 160, 195, 235));
-        RectF tr2(0.0f, ch * 0.055f, cw, S(24.0f));
-        g.DrawString(top.c_str(), -1, g_fontSmall, tr2, &sf, &tb);
+        LinearGradientBrush bdBrush(PointF(card.X, card.Y), PointF(card.GetRight(), card.GetBottom()),
+                                    Color(210, 255, 224, 150), Color(130, 128, 182, 255));
+        Pen bd(&bdBrush, S(1.6f));
+        g.DrawPath(&bd, &stage);
+
+        RectF inner = card;
+        inner.Inflate(-S(2.5f), -S(2.5f));
+        GraphicsPath inPath;
+        GetRoundRect(inPath, inner, S(21.5f));
+        Pen inBd(Color(45, 255, 255, 255), S(1.0f));
+        g.DrawPath(&inBd, &inPath);
     }
 }
 
@@ -1281,7 +1833,7 @@ static void Render()
     POINT ptDst = { g_winX, g_winY };
     SIZE  sz    = { g_W, g_H };
     POINT ptSrc = { 0, 0 };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, g_lotteryAnim ? g_winAlpha : (BYTE)255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_hwnd, screen, &ptDst, &sz, g_memDC, &ptSrc, 0, &bf, ULW_ALPHA);
     ReleaseDC(NULL, screen);
     /* DwmFlush 会阻塞到 DWM 完成一次合成（实测 8ms+/帧，占整帧 70%）。
@@ -1383,7 +1935,6 @@ static void ApplyHideMs(DWORD value)
         return;
     }
     g_hideMs = value;
-    g_resultTime = GetTickCount();
     g_data.hideMs = (int)value;
     g_dataDirty = true;
     SaveDataWithFeedback();
@@ -1519,6 +2070,7 @@ static bool IsOwnWindowForFocus(HWND h)
 {
     if (!h) return true;
     if (h == g_hwnd || h == g_timeDlg) return true;
+    if (g_histDlg && (h == g_histDlg || IsChild(g_histDlg, h))) return true;
     HWND adm = Admin_Hwnd();
     if (adm && (h == adm || IsChild(adm, h))) return true;
     return false;
@@ -1605,14 +2157,17 @@ static bool RefreshCollapse()
         /* 收起：把手吸附到就近屏幕边缘；结果面板一并撤掉 */
         g_collapsed = true;
         ClampPos();     /* 与拖动把手一样，按当前显示器的工作区贴边 */
-        g_drawing       = false;
-        g_result        = -1;
-        g_prevResult    = -1;
-        g_dualPanel     = false;
-        g_dualAnimStart = 0;
-        g_target        = 0;
-        g_progress      = 0.0;
-        g_animDur       = 0;
+        g_drawing         = false;
+        g_result          = -1;
+        g_cards.clear();
+        g_batchResults.clear();
+        g_stackAnimStart  = 0;
+        g_pressCloseCard  = -1;
+        g_pressWrongCard  = -1;
+        g_pressBatchWrong = -1;
+        g_target          = 0;
+        g_progress        = 0.0;
+        g_animDur         = 0;
     } else {
         /* 展开：从把手当前所在的屏幕侧就近展开 */
         RestoreBallFromEdge();
@@ -1631,34 +2186,130 @@ static void OpenCollapsedForThisPeriod()
     g_manualCollapsed = false;     /* 手动展开 = 取消手动收起 */
 }
 
+static int RecordDrawHistory(int sid, const std::wstring &subject, int dateKey,
+                             bool isLottery, const SYSTEMTIME &now)
+{
+    if (sid <= 0) return 0;
+    DrawRecord rec;
+    rec.id          = g_nextHistoryId++;
+    rec.sid         = sid;
+    rec.subject     = isLottery ? L"抽奖" : subject;
+    rec.periodLabel = LivePeriodLabel();
+    rec.timeText    = ClockText(now.wHour, now.wMinute);
+    rec.dateKey     = dateKey;
+    rec.isLottery   = isLottery;
+    rec.wrongBumped = false;
+    g_history.insert(g_history.begin(), rec);
+    if (g_history.size() > 60) g_history.resize(60);
+    return rec.id;
+}
+
+static void MarkHistoryBumped(int historyId)
+{
+    if (historyId <= 0) return;
+    for (size_t i = 0; i < g_history.size(); ++i) {
+        if (g_history[i].id == historyId) {
+            g_history[i].wrongBumped = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < g_cards.size(); ++i) {
+        if (g_cards[i].historyId == historyId) g_cards[i].wrongBumped = true;
+        for (size_t j = 0; j < g_cards[i].batchItems.size(); ++j) {
+            if (g_cards[i].batchItems[j].historyId == historyId)
+                g_cards[i].batchItems[j].wrongBumped = true;
+        }
+    }
+    RefreshHistoryList();
+}
+
+static void ClosePanel()
+{
+    g_drawing         = false;
+    g_result          = -1;
+    g_cards.clear();
+    g_batchResults.clear();
+    g_stackAnimStart  = 0;
+    g_pressCloseCard  = -1;
+    g_pressWrongCard  = -1;
+    g_pressBatchWrong = -1;
+    SetPanelTarget(0);
+}
+
+static void RemoveCardAt(int index)
+{
+    if (index < 0 || index >= (int)g_cards.size()) return;
+    const bool wasDrawing = g_cards[index].drawing;
+    if (g_cards.size() <= 1) {
+        ClosePanel();
+        return;
+    }
+    SnapshotCardRects();
+    g_cards.erase(g_cards.begin() + index);
+    if (wasDrawing) g_drawing = false;
+    g_pressCloseCard  = -1;
+    g_pressWrongCard  = -1;
+    g_pressBatchWrong = -1;
+    g_stackAnimStart  = GetTickCount();
+}
+
 static void StartDraw()
 {
     if (g_drawing || g_lotteryAnim) return;
     if (g_collapsed) OpenCollapsedForThisPeriod();   /* 收起态下抽签先展开整颗球 */
     UpdateFlip();                  /* 按球当前位置确定面板往哪边弹 */
 
-    /* 上一次结果框尚未自动收起时再点抽人：旧框上移并双框缩小显示 */
-    if (!g_lotteryMode && g_target == 1 && g_progress > 0.2 && g_result > 0) {
-        const bool wasDual = (g_dualPanel && g_prevResult > 0);
-        g_prevResult    = g_result;
-        g_prevSubject   = g_resultSubject;
-        g_prevCaption   = g_resultCaption;
-        g_prevDate      = g_resultDate;
-        g_dualPanel     = true;
-        g_dualAnimStart = wasDual ? 0 : GetTickCount();
-    } else {
-        g_prevResult    = -1;
-        g_dualPanel     = false;
-        g_dualAnimStart = 0;
-    }
-
     SYSTEMTIME now;
     GetLocalTime(&now);
     CaptureDrawContext(now);
-    g_drawing   = true;
-    g_result    = -1;
+    if (g_drawCount > 1) g_resultCaption += L" · 连抽" + IntToW(g_drawCount) + L"人";
+
+    /* 是否将本次抽取叠加入多框结果栈：
+       普通单人模式 + 当前已有尚未收起的单人结果卡 → 保留旧卡并上移（最多 4 张，超 4 张自动淘汰最旧的） */
+    const bool hasStackable = (!g_lotteryMode && g_drawCount == 1 && g_target == 1 && g_progress > 0.2 &&
+                               !g_cards.empty() && g_cards.back().batchItems.size() < 2 && g_cards.back().sid > 0);
+
+    ResultCard card;
+    card.sid         = -1;
+    card.subject     = g_resultSubject;
+    card.caption     = g_resultCaption;
+    card.dateKey     = g_resultDate;
+    card.drawing     = true;
+    card.finishTime  = 0;
+    card.wrongBumped = false;
+    card.historyId   = 0;
+    card.hasAnimFrom = false;
+    card.animX0 = card.animY0 = card.animW0 = card.animH0 = 0.0f;
+
+    if (hasStackable) {
+        SnapshotCardRects();
+        if ((int)g_cards.size() >= MAX_STACK_CARDS) {
+            g_cards.erase(g_cards.begin()); /* 已满 4 张时自动淘汰最旧那张（仍在历史速览中保留） */
+        }
+        /* 新卡从底部位置平滑展开 */
+        float tx, ty, tw, th;
+        CardTargetRect((int)g_cards.size(), (int)g_cards.size() + 1, tx, ty, tw, th);
+        card.hasAnimFrom = true;
+        card.animX0 = tx;
+        card.animY0 = ty + th - S(18.0f);
+        card.animW0 = tw;
+        card.animH0 = S(18.0f);
+        g_cards.push_back(card);
+        g_stackAnimStart = GetTickCount();
+    } else {
+        g_cards.clear();
+        g_cards.push_back(card);
+        g_stackAnimStart = 0;
+    }
+
+    g_drawing         = true;
+    g_result          = -1;
+    g_batchResults.clear();
+    g_pressCloseCard  = -1;
+    g_pressWrongCard  = -1;
+    g_pressBatchWrong = -1;
     SetPanelTarget(1);
-    g_drawStart = GetTickCount();
+    g_drawStart       = GetTickCount();
     /* 异步归还焦点给点球前的前台程序（PPT / 希沃），让自己不再占着焦点。 */
     PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
 }
@@ -1667,27 +2318,65 @@ static void FinishDraw()
 {
     SYSTEMTIME now;
     GetLocalTime(&now);
-    if (Data_LocalDateKey(now) != g_resultDate) CaptureDrawContext(now);
-    const int sid = DrawStudent(g_resultSubject, NULL);
-    g_result = sid > 0 ? sid : 0;
-    g_drawing    = false;
+
+    /* 找到正在旋转抽取的那张卡片（通常为最后一张，避免期间旧卡独立过期导致索引变化） */
+    int drawIdx = -1;
+    for (int i = (int)g_cards.size() - 1; i >= 0; --i) {
+        if (g_cards[i].drawing) { drawIdx = i; break; }
+    }
+    if (drawIdx < 0) {
+        ResultCard fallback;
+        fallback.sid = -1; fallback.subject = g_resultSubject; fallback.caption = g_resultCaption;
+        fallback.dateKey = g_resultDate; fallback.drawing = true; fallback.finishTime = 0;
+        fallback.wrongBumped = false; fallback.historyId = 0; fallback.hasAnimFrom = false;
+        g_cards.push_back(fallback);
+        drawIdx = (int)g_cards.size() - 1;
+    }
+
+    ResultCard &card = g_cards[drawIdx];
+    if (Data_LocalDateKey(now) != card.dateKey) {
+        CaptureDrawContext(now);
+        if (g_drawCount > 1) g_resultCaption += L" · 连抽" + IntToW(g_drawCount) + L"人";
+        card.dateKey = g_resultDate;
+        card.subject = g_resultSubject;
+        card.caption = g_resultCaption;
+    }
+
+    g_batchResults.clear();
+    g_pressBatchWrong = -1;
+    card.batchItems.clear();
+
+    if (g_drawCount > 1) {
+        std::vector<int> picked = DrawStudentsBatch(card.subject, g_drawCount, g_lotteryMode);
+        for (size_t i = 0; i < picked.size(); ++i) {
+            int hid = RecordDrawHistory(picked[i], card.subject, card.dateKey, g_lotteryMode, now);
+            BatchItem bi{picked[i], false, hid};
+            card.batchItems.push_back(bi);
+            g_batchResults.push_back(bi);
+        }
+        card.sid       = picked.empty() ? 0 : picked[0];
+        card.historyId = card.batchItems.empty() ? 0 : card.batchItems[0].historyId;
+    } else {
+        /* 抽奖模式使用完全独立的权重与已抽轮次，平时上课走各科独立权重 */
+        const int sid = g_lotteryMode ? DrawLotteryStudent(NULL) : DrawStudent(card.subject, NULL);
+        card.sid       = sid > 0 ? sid : 0;
+        card.historyId = RecordDrawHistory(card.sid, card.subject, card.dateKey, g_lotteryMode, now);
+    }
+
+    const DWORD finishTick = GetTickCount();
+    card.drawing     = false;
+    card.finishTime  = finishTick; /* 本卡独立计时起点，不影响其它已有卡片的倒计时 */
+    g_result         = card.sid;
+    g_resultTime     = finishTick;
+    g_drawing        = false;
+    RefreshHistoryList();
     SetPanelTarget(1);
-    g_resultTime = GetTickCount();
+
     if (g_lotteryMode && g_result > 0) {
         EnterLottery();
         if (g_big) ClampPos();
     }
     PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
-}
-
-static void ClosePanel()
-{
-    g_drawing       = false;
-    g_result        = -1;
-    g_prevResult    = -1;
-    g_dualPanel     = false;
-    g_dualAnimStart = 0;
-    SetPanelTarget(0);
 }
 
 /* ---------------------------------------------------------------------
@@ -1702,8 +2391,8 @@ static void KeepOnTop()
 {
     /* 管理窗口开着的时候不要抢，否则浮窗会盖在教学窗口的管理界面上 */
     if (g_adminOpen) return;
-    /* 输入框开着时更不能抢：它靠“浮窗垫在下面”才能露出来（见 AskHideMs） */
-    if (g_timeDlg) return;
+    /* 输入框或历史速览窗口开着时不要抢置顶 */
+    if (g_timeDlg || g_histDlg) return;
     /* 面板滑动中不重排 z-order：SetWindowPos 会触发一次 DWM 重合成，动画里就是一次卡顿 */
     if (g_animDur > 0) return;
 
@@ -1761,9 +2450,10 @@ static void OnFrame()
         }
         changed = true;
     }
-    if (g_dualPanel && g_dualAnimStart != 0) {
-        if (GetTickCount() - g_dualAnimStart >= DUAL_ANIM_MS) {
-            g_dualAnimStart = 0;
+    if (g_stackAnimStart != 0) {
+        if (GetTickCount() - g_stackAnimStart >= STACK_ANIM_MS) {
+            g_stackAnimStart = 0;
+            for (size_t i = 0; i < g_cards.size(); ++i) g_cards[i].hasAnimFrom = false;
             g_syncFrame = true;
         }
         changed = true;
@@ -1784,10 +2474,35 @@ static void OnFrame()
         if (lt > LOTTERY_SEC) { ExitLottery(); ClampPos(); ClosePanel(); PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0); }
         changed = true;
     }
-    if (!g_lotteryAnim && !g_drawing && g_target == 1 &&
-        g_hideMs > 0 && GetTickCount() - g_resultTime >= g_hideMs) {
-        ClosePanel();
-        changed = true;
+    /* 各张卡片彼此独立计时：哪张先到 g_hideMs，就只自动收起哪一张，不影响其它卡片 */
+    if (!g_lotteryAnim && g_target == 1 && g_hideMs > 0 && !g_cards.empty()) {
+        const DWORD nowTick = GetTickCount();
+        bool anyExpired = false;
+        for (size_t i = 0; i < g_cards.size(); ++i) {
+            if (!g_cards[i].drawing && (nowTick - g_cards[i].finishTime >= g_hideMs)) {
+                anyExpired = true;
+                break;
+            }
+        }
+        if (anyExpired) {
+            SnapshotCardRects();
+            for (size_t i = 0; i < g_cards.size(); ) {
+                if (!g_cards[i].drawing && (nowTick - g_cards[i].finishTime >= g_hideMs)) {
+                    g_cards.erase(g_cards.begin() + (int)i);
+                } else {
+                    ++i;
+                }
+            }
+            g_pressCloseCard  = -1;
+            g_pressWrongCard  = -1;
+            g_pressBatchWrong = -1;
+            if (g_cards.empty()) {
+                ClosePanel();
+            } else {
+                g_stackAnimStart = nowTick;
+            }
+            changed = true;
+        }
     }
     if (changed) Render();
 }
@@ -1947,6 +2662,317 @@ static bool AskHideMs(DWORD cur, DWORD *out)
     return g_timeOk;
 }
 
+
+/* --- 自定义连抽人数输入框（右键菜单 → 连抽人数 → 自定义…） --- */
+static bool AskDrawCount(int cur, int *out)
+{
+    if (!RegisterTimeDlg()) return false;
+    g_timeOk  = false;
+    g_timeVal = (DWORD)cur;
+
+    const int cw = S(430.0f), ch = S(132.0f);
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex = WS_EX_TOPMOST;
+    RECT rc = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&rc, st, FALSE, ex);
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+
+    const RECT work = WorkAreaAt(BallScreenPoint());
+    int px = work.left + (work.right - work.left - ww) / 2;
+    int py = work.top + (work.bottom - work.top - wh) / 2;
+
+    g_timeDlg = CreateWindowExW(ex, kTimeCls, L"自定义连抽人数", st,
+                                px, py, ww, wh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_timeDlg) return false;
+
+    /* 复用小对话框，替换静态提示文字 */
+    HWND child = GetWindow(g_timeDlg, GW_CHILD);
+    int staticIdx = 0;
+    while (child) {
+        wchar_t cls[32] = {0};
+        GetClassNameW(child, cls, 31);
+        if (lstrcmpiW(cls, L"STATIC") == 0) {
+            if (staticIdx == 0) SetWindowTextW(child, L"每次点击悬浮球同时抽取几名学生？");
+            else if (staticIdx == 1) SetWindowTextW(child, L"人（1 = 默认单抽，最多 10 人）");
+            ++staticIdx;
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    SendMessageW(g_timeEdit, EM_SETLIMITTEXT, 2, 0);
+    SetWindowTextW(g_timeEdit, IntToW(cur).c_str());
+    ShowWindow(g_timeDlg, SW_SHOW);
+    UpdateWindow(g_timeDlg);
+    SetWindowPos(g_hwnd, g_timeDlg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(g_timeDlg);
+    SetFocus(g_timeEdit);
+    SendMessageW(g_timeEdit, EM_SETSEL, 0, -1);
+
+    while (IsWindow(g_timeDlg)) {
+        MSG msg;
+        if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                if (IsWindow(g_timeDlg)) DestroyWindow(g_timeDlg);
+                PostQuitMessage(0);
+                break;
+            }
+            if (!IsDialogMessageW(g_timeDlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            OnFrame();
+            Sleep(8);
+        }
+    }
+    g_timeDlg = NULL;
+    SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    if (g_timeOk && out) {
+        /* TimeDlgProc 会把值乘以 1000 存入 g_timeVal，这里还原为人数并夹取到 1..10 */
+        int n = (int)(g_timeVal / 1000);
+        if (n < 1) n = 1;
+        if (n > 10) n = 10;
+        *out = n;
+        return true;
+    }
+    return false;
+}
+
+/* --- 点名历史速览窗口（非模态、置顶，支持直接对历史记录执行答错加权） --- */
+static const wchar_t *kHistCls = L"ChouXuehaoHistDlg";
+enum { IDC_HIST_LV = 2101, IDC_HIST_BUMP, IDC_HIST_CLEAR, IDC_HIST_CLOSE, IDC_HIST_STATUS };
+
+static void RefreshHistoryList()
+{
+    if (!g_histLv || !IsWindow(g_histLv)) return;
+    int selId = 0;
+    int sel = ListView_GetNextItem(g_histLv, -1, LVNI_SELECTED);
+    if (sel >= 0) {
+        LVITEMW cur; ZeroMemory(&cur, sizeof(cur));
+        cur.mask = LVIF_PARAM; cur.iItem = sel;
+        if (ListView_GetItem(g_histLv, &cur)) selId = (int)cur.lParam;
+    }
+
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    const int today = Data_LocalDateKey(now);
+
+    SendMessageW(g_histLv, WM_SETREDRAW, FALSE, 0);
+    (void)ListView_DeleteAllItems(g_histLv);
+    int restoreRow = -1;
+    for (size_t i = 0; i < g_history.size(); ++i) {
+        const DrawRecord &rec = g_history[i];
+        LVITEMW it; ZeroMemory(&it, sizeof(it));
+        it.mask = LVIF_TEXT | LVIF_PARAM;
+        it.iItem = (int)i;
+        it.lParam = rec.id;
+        it.pszText = (LPWSTR)rec.timeText.c_str();
+        int row = ListView_InsertItem(g_histLv, &it);
+        if (row < 0) continue;
+        if (rec.id == selId) restoreRow = row;
+
+        ListView_SetItemText(g_histLv, row, 1, (LPWSTR)rec.subject.c_str());
+        std::wstring sidTxt = IntToW(rec.sid);
+        ListView_SetItemText(g_histLv, row, 2, (LPWSTR)sidTxt.c_str());
+        std::wstring nm = StudentName(rec.sid);
+        if (nm.empty()) nm = L"—";
+        ListView_SetItemText(g_histLv, row, 3, (LPWSTR)nm.c_str());
+
+        std::wstring st;
+        if (rec.isLottery) st = L"抽奖结果";
+        else if (rec.wrongBumped) st = L"✓ 已答错加权";
+        else if (rec.dateKey != today) st = L"已跨日";
+        else st = L"—";
+        ListView_SetItemText(g_histLv, row, 4, (LPWSTR)st.c_str());
+    }
+    if (restoreRow >= 0) {
+        ListView_SetItemState(g_histLv, restoreRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    } else if (!g_history.empty()) {
+        ListView_SetItemState(g_histLv, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    SendMessageW(g_histLv, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_histLv, NULL, TRUE);
+}
+
+static void BumpSelectedHistory()
+{
+    if (!g_histLv || !IsWindow(g_histLv)) return;
+    int sel = ListView_GetNextItem(g_histLv, -1, LVNI_SELECTED);
+    if (sel < 0) {
+        if (g_histStatus) SetWindowTextW(g_histStatus, L"请先在上方选中一条点名记录。");
+        return;
+    }
+    LVITEMW it; ZeroMemory(&it, sizeof(it));
+    it.mask = LVIF_PARAM; it.iItem = sel;
+    if (!ListView_GetItem(g_histLv, &it)) return;
+    int id = (int)it.lParam;
+
+    DrawRecord *target = NULL;
+    for (size_t i = 0; i < g_history.size(); ++i) {
+        if (g_history[i].id == id) { target = &g_history[i]; break; }
+    }
+    if (!target) return;
+
+    if (target->isLottery) {
+        if (g_histStatus) SetWindowTextW(g_histStatus, L"抽奖记录不参与课堂答错加权；如需调权重请用 lottery 账号登录管理。");
+        return;
+    }
+    if (target->wrongBumped) {
+        if (g_histStatus) SetWindowTextW(g_histStatus, L"该条点名记录已标记过答错加权。");
+        return;
+    }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    if (Data_LocalDateKey(now) != target->dateKey) {
+        if (g_histStatus) SetWindowTextW(g_histStatus, L"该条记录已跨日，不再调整今日权重或已抽记录。");
+        RefreshHistoryList();
+        return;
+    }
+
+    Data_BumpWrong(target->subject, target->sid);
+    MarkHistoryBumped(target->id);
+    if (g_dataDirty) SaveDataWithFeedback();
+    Render();
+
+    std::wstring label = StudentLabel(target->sid);
+    std::wstring msg = L"已为「" + target->subject + L"」" + label + L" 标记答错加权并保存。";
+    if (g_histStatus) SetWindowTextW(g_histStatus, msg.c_str());
+}
+
+static LRESULT CALLBACK HistDlgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_CREATE: {
+        HINSTANCE hi = GetModuleHandleW(NULL);
+        int dpiY = (int)(96.0f * g_scale + 0.5f);
+        g_histFont = CreateFontW(-MulDiv(9, dpiY, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                                 L"Microsoft YaHei UI");
+        HFONT f = g_histFont ? g_histFont : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+
+        HWND tip = CreateWindowExW(0, L"STATIC",
+            L"本次运行点名记录（最新在最前 · 选中或双击记录可直接答错加权）：",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+            S(14.0f), S(10.0f), S(492.0f), S(22.0f), h, NULL, hi, NULL);
+        SendMessageW(tip, WM_SETFONT, (WPARAM)f, TRUE);
+
+        g_histLv = CreateWindowExW(0, L"SysListView32", L"",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            S(14.0f), S(36.0f), S(492.0f), S(258.0f), h, (HMENU)(INT_PTR)IDC_HIST_LV, hi, NULL);
+        SendMessageW(g_histLv, WM_SETFONT, (WPARAM)f, TRUE);
+        (void)ListView_SetExtendedListViewStyle(g_histLv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+
+        static const wchar_t *kCols[5] = { L"时间", L"科目", L"学号", L"姓名", L"状态" };
+        static const int kW[5] = { 64, 78, 56, 118, 152 };
+        for (int i = 0; i < 5; ++i) {
+            LVCOLUMNW c; ZeroMemory(&c, sizeof(c));
+            c.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            c.pszText = (LPWSTR)kCols[i];
+            c.cx = S((float)kW[i]);
+            c.iSubItem = i;
+            (void)ListView_InsertColumn(g_histLv, i, &c);
+        }
+
+        g_histStatus = CreateWindowExW(0, L"STATIC", L"选中学生后点击「答错加权」即可立即生效。",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+            S(14.0f), S(300.0f), S(492.0f), S(22.0f), h, (HMENU)(INT_PTR)IDC_HIST_STATUS, hi, NULL);
+        SendMessageW(g_histStatus, WM_SETFONT, (WPARAM)f, TRUE);
+
+        g_histBumpBtn = CreateWindowExW(0, L"BUTTON", L"× 对选中学生答错加权",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            S(14.0f), S(328.0f), S(186.0f), S(32.0f), h, (HMENU)(INT_PTR)IDC_HIST_BUMP, hi, NULL);
+        g_histClearBtn = CreateWindowExW(0, L"BUTTON", L"清空列表",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            S(212.0f), S(328.0f), S(96.0f), S(32.0f), h, (HMENU)(INT_PTR)IDC_HIST_CLEAR, hi, NULL);
+        HWND closeBtn = CreateWindowExW(0, L"BUTTON", L"关闭",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            S(410.0f), S(328.0f), S(96.0f), S(32.0f), h, (HMENU)(INT_PTR)IDC_HIST_CLOSE, hi, NULL);
+        SendMessageW(g_histBumpBtn, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(g_histClearBtn, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(closeBtn, WM_SETFONT, (WPARAM)f, TRUE);
+        RefreshHistoryList();
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = (int)LOWORD(wp), code = (int)HIWORD(wp);
+        if (code == BN_CLICKED) {
+            if (id == IDC_HIST_BUMP || id == IDOK) BumpSelectedHistory();
+            else if (id == IDC_HIST_CLEAR) {
+                g_history.clear();
+                RefreshHistoryList();
+                if (g_histStatus) SetWindowTextW(g_histStatus, L"已清空历史列表（不影响已抽轮次与权重）。");
+            } else if (id == IDC_HIST_CLOSE || id == IDCANCEL) {
+                DestroyWindow(h);
+            }
+        }
+        return 0;
+    }
+    case WM_NOTIFY: {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh && nh->hwndFrom == g_histLv && nh->code == NM_DBLCLK) {
+            BumpSelectedHistory();
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        g_histDlg = g_histLv = g_histBumpBtn = g_histClearBtn = g_histStatus = NULL;
+        PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
+        return 0;
+    case WM_NCDESTROY:
+        if (g_histFont) { DeleteObject(g_histFont); g_histFont = NULL; }
+        break;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void OpenHistoryQuickView()
+{
+    if (g_histDlg && IsWindow(g_histDlg)) {
+        RefreshHistoryList();
+        SetForegroundWindow(g_histDlg);
+        return;
+    }
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc;
+    if (!GetClassInfoExW(GetModuleHandleW(NULL), kHistCls, &wc)) {
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = HistDlgProc;
+        wc.hInstance     = GetModuleHandleW(NULL);
+        wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = kHistCls;
+        wc.hIcon         = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+        wc.hIconSm       = wc.hIcon;
+        RegisterClassExW(&wc);
+    }
+
+    const int cw = S(520.0f), ch = S(374.0f);
+    DWORD st = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    DWORD ex = WS_EX_TOPMOST | WS_EX_CONTROLPARENT;
+    RECT rc = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&rc, st, FALSE, ex);
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+    const RECT work = WorkAreaAt(BallScreenPoint());
+    int px = work.left + (work.right - work.left - ww) / 2;
+    int py = work.top + (work.bottom - work.top - wh) / 2;
+
+    g_histDlg = CreateWindowExW(ex, kHistCls, L"抽学号 · 点名历史速览", st,
+                                px, py, ww, wh, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (g_histDlg) {
+        ShowWindow(g_histDlg, SW_SHOW);
+        SetForegroundWindow(g_histDlg);
+    }
+}
+
 static void ShowMenu()
 {
     SYSTEMTIME menuTime;
@@ -1956,8 +2982,24 @@ static void ShowMenu()
     POINT pt;
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, 1, L"再抽一次");
+    AppendMenuW(menu, MF_STRING, 1, g_drawCount > 1 ? (L"再抽一次（连抽 " + IntToW(g_drawCount) + L" 人）").c_str() : L"再抽一次");
     AppendMenuW(menu, MF_STRING, 2, L"收起面板");
+    {
+        std::wstring histTitle = L"点名历史速览…";
+        if (!g_history.empty()) histTitle += L"（最近 " + IntToW((int)g_history.size()) + L" 条）";
+        AppendMenuW(menu, MF_STRING, 340, histTitle.c_str());
+    }
+    {
+        HMENU cntMenu = CreatePopupMenu();
+        for (int n = 1; n <= 6; ++n) {
+            std::wstring label = (n == 1) ? L"1 人（默认单抽）" : (IntToW(n) + L" 人");
+            AppendMenuW(cntMenu, MF_STRING | (g_drawCount == n ? MF_CHECKED : 0), 350 + (UINT)n, label.c_str());
+        }
+        AppendMenuW(cntMenu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(cntMenu, MF_STRING | (g_drawCount > 6 ? MF_CHECKED : 0), 360, L"自定义人数…（1~10 人）");
+        std::wstring cntTitle = L"连抽人数（当前 " + IntToW(g_drawCount) + L" 人）";
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)cntMenu, cntTitle.c_str());
+    }
     /* V3.1.0 手动收起/展开：收起后浮窗变成屏幕边缘的「>」把手，
        点把手或再用本菜单即可展开。手动收起跨节保持，直到手动展开或重启。 */
     if (!g_collapsed) AppendMenuW(menu, MF_STRING, 330, L"收起浮窗（贴到屏幕边）");
@@ -2009,7 +3051,7 @@ static void ShowMenu()
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)spm, L"特殊模式（手动课表·当堂科目）");
 
     AppendMenuW(menu, MF_STRING | (g_lotteryMode ? MF_CHECKED : 0), 5, L"抽奖模式");
-    AppendMenuW(menu, MF_STRING, 6, L"重置所有科目的已抽记录");
+    AppendMenuW(menu, MF_STRING, 6, L"重置已抽记录（含课堂与抽奖）");
     AppendMenuW(menu, MF_STRING | (Data_AutoStartIsOn() ? MF_CHECKED : 0), 7, L"开机自动启动");
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -2060,6 +3102,17 @@ static void ShowMenu()
             RefreshSubject();
             Render();
         }
+    } else if (cmd == 340) {
+        OpenHistoryQuickView();
+    } else if (cmd >= 351 && cmd <= 356) {
+        g_drawCount = cmd - 350;
+        Render();
+    } else if (cmd == 360) {
+        int got = g_drawCount;
+        if (AskDrawCount(g_drawCount, &got)) {
+            g_drawCount = got;
+            Render();
+        }
     } else if (cmd == 320) {
         DWORD got = g_hideMs;
         if (AskHideMs(g_hideMs, &got)) {
@@ -2079,24 +3132,9 @@ static void ShowMenu()
         MessageBoxW(g_hwnd, message, L"开机自动启动", MB_OK | (changed ? MB_ICONINFORMATION : MB_ICONWARNING));
         Render();
     }
-    if (cmd != 3 && cmd != 4 && cmd != 320) {
+    if (cmd != 3 && cmd != 4 && cmd != 320 && cmd != 340 && cmd != 360) {
         PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
     }
-}
-
-static bool HitWrong(int x, int y)
-{
-    if (g_result <= 0 || g_resultDate != g_curDate || g_drawing || g_lotteryAnim || !g_target) return false;
-    if (g_progress < 0.9) return false;          /* 面板未完全展开不响应 */
-    float wx, wy, ww, wh;
-    if (g_dualPanel && g_prevResult > 0) {
-        float ax, topY, botY, rw, subH;
-        DualPanelRects(ax, topY, botY, rw, subH);
-        CardWrongBtnRect(ax, botY, rw, subH, true, wx, wy, ww, wh);
-    } else {
-        WrongBtnRect(wx, wy, ww, wh);
-    }
-    return HitRectPad(x, y, wx, wy, ww, wh, S(2.0f));
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -2123,20 +3161,45 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        if (g_lotteryAnim) { g_mouseDown = false; return 0; }  /* 抽奖动画中忽略点击 */
+        if (g_lotteryAnim) {
+            /* 揭晓中奖者后允许点击抽奖卡片任意位置提前关闭 */
+            float lt = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
+            if (lt >= LOTTERY_REVEAL + 0.15f) {
+                ExitLottery();
+                ClampPos();
+                ClosePanel();
+                Render();
+                PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
+            }
+            g_mouseDown = false;
+            return 0;
+        }
         g_mouseDown = true;
         g_dragging  = false;
         g_downBall  = HitBall(x, y);
         g_downPanel = HitPanel(x, y);
-        g_pressWrong = g_downPanel && HitWrong(x, y);
-        g_pressClose = g_downPanel && HitClose(x, y);
-        g_pressPrevWrong = g_downPanel && HitPrevWrong(x, y);
-        g_pressPrevClose = g_downPanel && HitPrevClose(x, y);
-        if (g_pressWrong || g_pressClose || g_pressPrevWrong || g_pressPrevClose) Render();
-        if (g_downBall || g_downPanel) CaptureFocusOnBallDown();
+        g_pressBatchWrong = g_downPanel ? HitBatchWrong(x, y) : -1;
+        g_pressCloseCard  = g_downPanel ? HitCardClose(x, y)  : -1;
+        g_pressWrongCard  = (g_downPanel && g_pressBatchWrong < 0) ? HitCardWrong(x, y) : -1;
+        if (g_pressWrongCard >= 0 && g_cards[g_pressWrongCard].wrongBumped) g_pressWrongCard = -1;
+        if (g_pressCloseCard >= 0 || g_pressWrongCard >= 0 || g_pressBatchWrong >= 0) Render();
+        if (g_downBall || g_downPanel) {
+            CaptureFocusOnBallDown();
+            SetCapture(hwnd);
+        }
         GetCursorPos(&g_ptDown);
         g_dragBallStart = BallScreenPoint();
-        if (g_downBall) SetCapture(hwnd);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE: {
+        if (g_mouseDown || g_dragging || g_pressCloseCard >= 0 || g_pressWrongCard >= 0 || g_pressBatchWrong >= 0) {
+            bool wasDragging = g_dragging;
+            g_mouseDown = g_dragging = g_downBall = g_downPanel = false;
+            g_pressCloseCard = g_pressWrongCard = g_pressBatchWrong = -1;
+            if (wasDragging) { ClampPos(); SavePos(); }
+            Render();
+        }
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -2160,10 +3223,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
         if (g_mouseDown) {
             g_mouseDown = false;
-            g_pressWrong = false;
-            g_pressClose = false;
-            g_pressPrevWrong = false;
-            g_pressPrevClose = false;
+            g_pressCloseCard  = -1;
+            g_pressWrongCard  = -1;
+            g_pressBatchWrong = -1;
             if (GetCapture() == hwnd) ReleaseCapture();
             bool click = !g_dragging;   /* 位移未超过阈值即视为点击 */
             if (click) {
@@ -2178,40 +3240,51 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         StartDraw();
                     }
                 } else if (g_downPanel) {
-                    if (HitPrevClose(x, y)) {
-                        g_dualPanel = false;
-                        g_prevResult = -1;
-                        g_dualAnimStart = 0;
+                    int closeIdx = HitCardClose(x, y);
+                    int batchIdx = HitBatchWrong(x, y);
+                    int wrongIdx = (batchIdx < 0) ? HitCardWrong(x, y) : -1;
+                    if (closeIdx >= 0) {
+                        RemoveCardAt(closeIdx); /* 独立关闭对应卡片，其余卡片保持各自倒计时 */
                         Render();
-                    } else if (HitPrevWrong(x, y)) {
-                        SYSTEMTIME now;
-                        GetLocalTime(&now);
-                        if (Data_LocalDateKey(now) == g_prevDate) {
-                            Data_BumpWrong(g_prevSubject, g_prevResult);
-                            if (g_dataDirty) SaveDataWithFeedback();
-                        } else {
-                            RefreshSubject(now);
-                            MessageBoxW(hwnd, L"该结果已跨日，未调整权重或今天的已抽记录。",
-                                        L"答错加权", MB_ICONINFORMATION | MB_OK);
+                    } else if (batchIdx >= 0 && g_cards.size() == 1 && batchIdx < (int)g_cards[0].batchItems.size()) {
+                        ResultCard &card = g_cards[0];
+                        BatchItem &item = card.batchItems[batchIdx];
+                        if (!item.wrongBumped) {
+                            SYSTEMTIME now;
+                            GetLocalTime(&now);
+                            if (Data_LocalDateKey(now) == card.dateKey) {
+                                Data_BumpWrong(card.subject, item.sid);
+                                item.wrongBumped = true;
+                                MarkHistoryBumped(item.historyId);
+                                if (g_dataDirty) SaveDataWithFeedback();
+                            } else {
+                                RefreshSubject(now);
+                                MessageBoxW(hwnd, L"结果已跨日，未调整权重或今天的已抽记录。",
+                                            L"答错加权", MB_ICONINFORMATION | MB_OK);
+                            }
                         }
                         Render();
-                    } else if (HitClose(x, y)) {
-                        ClosePanel();    /* 右上角叉叉：关掉面板 */
-                        Render();
-                    } else if (HitWrong(x, y)) {
-                        SYSTEMTIME now;
-                        GetLocalTime(&now);
-                        if (Data_LocalDateKey(now) == g_resultDate) {
-                            Data_BumpWrong(g_resultSubject, g_result);
-                            if (g_dataDirty) SaveDataWithFeedback();
-                        } else {
-                            RefreshSubject(now);
-                            MessageBoxW(hwnd, L"结果已跨日，未调整权重或今天的已抽记录。",
-                                        L"答错加权", MB_ICONINFORMATION | MB_OK);
+                    } else if (wrongIdx >= 0 && wrongIdx < (int)g_cards.size()) {
+                        ResultCard &card = g_cards[wrongIdx];
+                        if (!card.wrongBumped) {
+                            SYSTEMTIME now;
+                            GetLocalTime(&now);
+                            if (Data_LocalDateKey(now) == card.dateKey) {
+                                Data_BumpWrong(card.subject, card.sid);
+                                card.wrongBumped = true;
+                                MarkHistoryBumped(card.historyId);
+                                if (g_dataDirty) SaveDataWithFeedback();
+                            } else {
+                                RefreshSubject(now);
+                                MessageBoxW(hwnd, L"该结果已跨日，未调整权重或今天的已抽记录。",
+                                            L"答错加权", MB_ICONINFORMATION | MB_OK);
+                            }
                         }
                         Render();
                     } else {
-                        ClosePanel();    /* 点面板空白处：收起 */
+                        int cardIdx = HitCardIndex(x, y);
+                        if (cardIdx >= 0) RemoveCardAt(cardIdx);
+                        else ClosePanel();
                         Render();
                     }
                     PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
@@ -2238,12 +3311,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return MA_NOACTIVATE;
 
     case WM_NCHITTEST: {
+        if (g_lotteryAnim) return HTCLIENT;
         POINT p = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         ScreenToClient(hwnd, &p);
         if (HitBall(p.x, p.y) || HitPanel(p.x, p.y)) return HTCLIENT;
         return HTTRANSPARENT;
     }
     case WM_SETCURSOR: {
+        if (g_lotteryAnim) {
+            float lt = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
+            SetCursor(LoadCursor(NULL, lt >= LOTTERY_REVEAL + 0.15f ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
         POINT p;
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
@@ -2261,6 +3340,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
     case WM_DESTROY:
+        if (g_histDlg && IsWindow(g_histDlg)) DestroyWindow(g_histDlg);
         SavePos();
         PostQuitMessage(0);
         return 0;
@@ -2297,6 +3377,7 @@ static void FreeFloatFonts()
     delete g_fontGiantGlow; g_fontGiantGlow = NULL;
     delete g_fontDualNum;   g_fontDualNum = NULL;
     delete g_fontDualName;  g_fontDualName = NULL;
+    delete g_fontCompact;   g_fontCompact = NULL;
     delete g_fontDualTiny;  g_fontDualTiny = NULL;
     delete g_family;        g_family = NULL;
 }
@@ -2330,11 +3411,12 @@ static bool TryFloatFonts(FontFamily *family)
     g_fontName      = MakeFloatFont(26.0f, bold);
     g_fontGiant     = MakeFloatFont(96.0f, bold);
     g_fontGiantGlow = MakeFloatFont(112.0f, bold);
-    g_fontDualNum   = MakeFloatFont(24.0f, bold);
-    g_fontDualName  = MakeFloatFont(18.0f, bold);
-    g_fontDualTiny  = MakeFloatFont(11.0f);
+    g_fontDualNum   = MakeFloatFont(21.0f, bold);
+    g_fontDualName  = MakeFloatFont(16.5f, bold);
+    g_fontCompact   = MakeFloatFont(14.5f, bold);
+    g_fontDualTiny  = MakeFloatFont(10.5f);
     if (g_fontBig && g_fontSmall && g_fontBall && g_fontTiny && g_fontName &&
-        g_fontGiant && g_fontGiantGlow && g_fontDualNum && g_fontDualName && g_fontDualTiny) return true;
+        g_fontGiant && g_fontGiantGlow && g_fontDualNum && g_fontDualName && g_fontCompact && g_fontDualTiny) return true;
     FreeFloatFonts();
     return false;
 }
@@ -2520,6 +3602,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
                     continue;
                 }
                 if (IsDialogMessageW(adm, &msg)) continue;
+            }
+            if (g_histDlg && IsWindow(g_histDlg) && (msg.hwnd == g_histDlg || IsChild(g_histDlg, msg.hwnd))) {
+                if (IsDialogMessageW(g_histDlg, &msg)) continue;
             }
             TranslateMessage(&msg);
             DispatchMessage(&msg);

@@ -23,7 +23,7 @@
 #include <algorithm>
 #include <utility>
 
-#define TT_PALETTE_MAX 16   /* 科目块按钮池上限 */
+#define TT_PALETTE_MAX 32   /* 科目块按钮池上限（双列排布，最多支持 32 个科目） */
 
 #define CLS_ADMIN L"ChouxuehaoAdmin"
 
@@ -31,7 +31,7 @@ enum {
     IDC_USER = 1001, IDC_PASS, IDC_LOGIN, IDC_CANCEL, IDC_LOGINMSG,
     IDC_WHO, IDC_SUBJECT, IDC_SAVEBTN, IDC_STATUS,
     IDC_TAB0 = 1020, IDC_TAB1, IDC_TAB2, IDC_TAB3, IDC_TAB4, IDC_TAB5,
-    IDC_LV = 1040, IDC_WEDIT, IDC_WAPPLY, IDC_WRESET, IDC_WZERO, IDC_TIP0,
+    IDC_LV = 1040, IDC_WEDIT, IDC_WAPPLY, IDC_WRESET, IDC_WZERO, IDC_TIP0, IDC_LRESETDRAW,
     IDC_SLOTS = 1050, IDC_TT, IDC_TTAPPLY, IDC_TIP1,
     IDC_SU = 1055, IDC_SP, IDC_TEACH, IDC_TAPPLY, IDC_TIP2,
     IDC_ROSTER = 1060, IDC_RIMPORT, IDC_RAPPLY, IDC_TIP3,
@@ -58,7 +58,7 @@ static const float ZOOM_MIN = 0.70f, ZOOM_MAX = 2.00f;
 static DWORD g_zoomApplyAt = 0;
 static void ApplyZoomNow(HWND w);
 static int    g_curPage = 0;
-static bool   g_authenticated = false, g_super = false;
+static bool   g_authenticated = false, g_super = false, g_lotteryAdmin = false;
 static std::wstring g_loginUser, g_loginName;
 static std::vector<std::wstring> g_mySubjects;
 static std::wstring g_editSubject;
@@ -66,7 +66,7 @@ static std::wstring g_editSubject;
 static HWND hUser, hPass, hLoginBtn, hLoginMsg;
 static HWND hWho, hSubject, hSaveBtn, hStatus;
 static HWND hTab[PAGE_COUNT];
-static HWND hLv, hWEdit, hWApply, hWReset, hWZero, hTip0;
+static HWND hLv, hWEdit, hWApply, hWReset, hWZero, hTip0, hLResetDraw = NULL;
 static HWND hSlots, hTtApply, hTip1;
 static HWND hSu, hSp, hTeach, hTApply, hTip2;
 static HWND hSubj = NULL, hSubjApply = NULL;   /* 科目列表编辑框 + 应用按钮（页2） */
@@ -113,7 +113,7 @@ static const int WEIGHT_WIDTHS[] = { 80, 130, 90, 120 };
 
 static void ClearSession()
 {
-    g_authenticated = g_super = false;
+    g_authenticated = g_super = g_lotteryAdmin = false;
     g_loginUser.clear();
     g_loginName.clear();
     g_mySubjects.clear();
@@ -261,8 +261,8 @@ static void BuildUI(HWND w)
                        260, 366, 380, 26, IDC_LOGINMSG, g_font);
         cLogin.add(hLoginMsg);
         HWND tip = Mk(w, L"STATIC",
-                      L"提示：平时抽学号不需要登录。登录后老师可以调整自己科目的加权。",
-                      SS_CENTER | SS_CENTERIMAGE, 180, 404, 540, 26, 0, g_font);
+                      L"提示：平时抽学号不需要登录。老师/管理员管理课堂加权，lottery 账号独立管理抽奖加权。",
+                      SS_CENTER | SS_CENTERIMAGE, 130, 404, 640, 26, 0, g_font);
         cLogin.add(tip);
     }
 
@@ -322,6 +322,10 @@ static void BuildUI(HWND w)
         hWZero = Mk(w, L"BUTTON", L"选中学生设为 0（不抽他）", BS_PUSHBUTTON | WS_TABSTOP,
                     628, 224, 256, 30, IDC_WZERO, g_font);
         cPage[0].add(hWZero);
+        hLResetDraw = Mk(w, L"BUTTON", L"重置本轮抽奖已抽记录", BS_PUSHBUTTON | WS_TABSTOP,
+                         628, 262, 256, 30, IDC_LRESETDRAW, g_font);
+        cPage[0].add(hLResetDraw);
+        ShowWindow(hLResetDraw, SW_HIDE);
         hTip0 = Mk(w, L"STATIC",
                    L"权重说明\r\n"
                    L"1.0＝标准机会\r\n"
@@ -332,7 +336,7 @@ static void BuildUI(HWND w)
                    L"1 张，轮空一圈才会重抽，\r\n"
                    L"老抽到同几个人不可能发生。\r\n"
                    L"改完立刻生效并自动保存。",
-                   SS_LEFT | WS_BORDER, 628, 264, 256, 230, IDC_TIP0, g_font);
+                   SS_LEFT | WS_BORDER, 628, 302, 256, 230, IDC_TIP0, g_font);
         cPage[0].add(hTip0);
     }
 
@@ -358,20 +362,22 @@ static void BuildUI(HWND w)
         (void)ListView_SetExtendedListViewStyle(hTtGrid,
                      LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 
-        /* 右侧科目块侧栏 */
+        /* 右侧科目块侧栏（双列布局，最多支持 32 个科目） */
         cPage[1].add(Mk(w, L"STATIC", L"科目块", SS_LEFT | SS_CENTERIMAGE,
-                        762, 118, 122, 22, 0, g_font));
+                        758, 118, 134, 22, 0, g_font));
         hTtSel = Mk(w, L"STATIC", L"未选科目", SS_LEFT | SS_CENTERIMAGE | WS_BORDER,
-                    762, 146, 122, 26, IDC_TTSEL, g_font);
+                    758, 146, 134, 26, IDC_TTSEL, g_font);
         cPage[1].add(hTtSel);
         hTtErase = Mk(w, L"BUTTON", L"擦除此格", BS_PUSHBUTTON | WS_TABSTOP,
-                      762, 178, 122, 28, IDC_TTERASE, g_font);
+                      758, 178, 134, 28, IDC_TTERASE, g_font);
         cPage[1].add(hTtErase);
 
-        /* 科目块按钮池：固定数量，随页显隐，按科目数量显示对应个数 */
+        /* 科目块按钮池：16 行 × 2 列 = 32 个，随页显隐 */
         for (int i = 0; i < TT_PALETTE_MAX; ++i) {
+            int col = i % 2;
+            int row = i / 2;
             HWND b = Mk(w, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP,
-                        762, 212 + i * 28, 122, 26, IDC_PALETTE0 + i, g_font);
+                        758 + col * 69, 212 + row * 26, 65, 24, IDC_PALETTE0 + i, g_font);
             g_palette.push_back(b);
             cPage[1].add(b);
             ShowWindow(b, SW_HIDE);
@@ -585,12 +591,16 @@ static void ShowPage(int p)
     static const wchar_t *kTabName[PAGE_COUNT] =
         { L"加权", L"课表", L"老师账号", L"花名册", L"数据", L"偏好" };
     for (int i = 0; i < PAGE_COUNT; ++i) {
-        std::wstring t = (i == p) ? (std::wstring(L"● ") + kTabName[i])
-                                  : (std::wstring(L"○ ") + kTabName[i]);
+        const wchar_t *label = (i == 0 && g_lotteryAdmin) ? L"抽奖加权" : kTabName[i];
+        std::wstring t = (i == p) ? (std::wstring(L"● ") + label)
+                                  : (std::wstring(L"○ ") + label);
         SetText(hTab[i], t);
     }
 
-    if (p == 0) RefreshWeightList();
+    if (p == 0) {
+        ShowWindow(hLResetDraw, g_lotteryAdmin ? SW_SHOW : SW_HIDE);
+        RefreshWeightList();
+    }
     if (p == 1) {
         PutField(hSlots, Data_SectionBody(L"slots"));
         BuildTimetableGrid();
@@ -679,6 +689,14 @@ static std::wstring SelectedSubject()
 static void RefreshSubjectCombo()
 {
     SendMessageW(hSubject, CB_RESETCONTENT, 0, 0);
+    if (g_lotteryAdmin) {
+        SendMessageW(hSubject, CB_ADDSTRING, 0, (LPARAM)L"抽奖模式（独立权重）");
+        SendMessageW(hSubject, CB_SETCURSEL, 0, 0);
+        EnableWindow(hSubject, FALSE);
+        g_editSubject = L"抽奖模式";
+        return;
+    }
+    EnableWindow(hSubject, TRUE);
     const auto &choices = SubjectChoices();
     LRESULT selected = CB_ERR;
     for (size_t index = 0; index < choices.size(); ++index) {
@@ -698,8 +716,11 @@ static void EnterAdminView()
     cTop.show(true);
 
     std::wstring who;
-    if (g_super) who = L"当前登录：" + g_loginUser + L"（超级管理员，可修改全部数据）";
-    else {
+    if (g_lotteryAdmin) {
+        who = L"当前登录：" + g_loginUser + L"（抽奖管理员 · 独立管理抽奖权重）";
+    } else if (g_super) {
+        who = L"当前登录：" + g_loginUser + L"（超级管理员，可修改全部数据）";
+    } else {
         who = L"当前登录：" + (g_loginName.empty() ? g_loginUser : g_loginName) + L"（";
         for (size_t i = 0; i < g_mySubjects.size(); ++i) {
             if (i) who += L"、";
@@ -709,9 +730,36 @@ static void EnterAdminView()
     }
     SetText(hWho, who);
 
+    if (g_lotteryAdmin) {
+        SetText(hWReset, L"抽奖权重全部重置为 1.0");
+        SetText(hWZero, L"选中学生设为 0（不参与抽奖）");
+        SetText(hTip0,
+                L"抽奖权重说明（完全独立于课堂）\r\n"
+                L"1.0＝标准均等机会（默认全员 1.0）\r\n"
+                L"2.0＝本轮抽奖中概率翻倍\r\n"
+                L"0＝不参与抽奖模式\r\n"
+                L"\r\n"
+                L"抽奖模式拥有独立的已抽轮次与权重，\r\n"
+                L"不会影响或读取平时上课的各科加权。\r\n"
+                L"改完立刻生效并自动保存。");
+    } else {
+        SetText(hWReset, L"该科目全部重置为 1.0");
+        SetText(hWZero, L"选中学生设为 0（不抽他）");
+        SetText(hTip0,
+                L"权重说明\r\n"
+                L"1.0＝标准机会\r\n"
+                L"2.0＝本轮里更早轮到他\r\n"
+                L"0＝这节课不抽他\r\n"
+                L"\r\n"
+                L"公平袋模式：名单里每人进袋\r\n"
+                L"1 张，轮空一圈才会重抽，\r\n"
+                L"老抽到同几个人不可能发生。\r\n"
+                L"改完立刻生效并自动保存。");
+    }
+
     RefreshSubjectCombo();
 
-    /* 老师只给「加权」页 */
+    /* 老师和抽奖管理员只显示页 0 */
     for (int i = 1; i < PAGE_COUNT; ++i) ShowWindow(hTab[i], g_super ? SW_SHOW : SW_HIDE);
 
     ShowPage(0);
@@ -733,6 +781,18 @@ static void DoLogin()
         g_super = true;
         g_loginUser = u;
         g_loginName = L"超级管理员";
+        g_mySubjects.clear();
+        g_authenticated = true;
+        EnterAdminView();
+        return;
+    }
+
+    if (u == g_data.lotteryUser) {
+        if (p != g_data.lotteryPass) { SetText(hLoginMsg, L"密码不对"); SetFocus(hPass); return; }
+        g_lotteryAdmin = true;
+        g_super = false;
+        g_loginUser = u;
+        g_loginName = L"抽奖管理员";
         g_mySubjects.clear();
         g_authenticated = true;
         EnterAdminView();
@@ -774,6 +834,7 @@ static int LvSelSid()
 
 static bool CanEditWeight()
 {
+    if (g_lotteryAdmin) return g_authenticated && g_curPage == 0;
     return g_authenticated && g_curPage == 0 && !g_editSubject.empty() &&
            g_editSubject == SelectedSubject() && IsSubjectKnown(g_editSubject);
 }
@@ -782,7 +843,8 @@ static void SyncWeightEdit()
 {
     const int sid = LvSelSid();
     const bool selected = sid >= 0 && CanEditWeight();
-    PutField(hWEdit, selected ? WeightText(SubjectWeight(g_editSubject, sid)) : std::wstring());
+    const double curW = selected ? (g_lotteryAdmin ? LotteryWeight(sid) : SubjectWeight(g_editSubject, sid)) : 1.0;
+    PutField(hWEdit, selected ? WeightText(curW) : std::wstring());
     EnableWindow(hWEdit, selected);
     EnableWindow(hWApply, selected);
     EnableWindow(hWZero, selected);
@@ -814,9 +876,9 @@ static void RefreshWeightList()
         if (sid == selectedSid) restoreRow = row;
         std::wstring nm = StudentName(sid);
         LvSet(hLv, row, 1, nm.empty() ? L"—" : nm);
-        LvSet(hLv, row, 2, WeightText(SubjectWeight(sub, sid)));
-
-        double pr = StudentProb(sub, sid);
+        const double w = g_lotteryAdmin ? LotteryWeight(sid) : SubjectWeight(sub, sid);
+        const double pr = g_lotteryAdmin ? LotteryProb(sid) : StudentProb(sub, sid);
+        LvSet(hLv, row, 2, WeightText(w));
         LvSet(hLv, row, 3, DoubleToW(pr * 100.0, 2) + L"%");
     }
     if (restoreRow >= 0) {
@@ -833,7 +895,16 @@ static void ApplyWeight(double v)
 {
     int sid = LvSelSid();
     if (sid < 0 || !CanEditWeight()) {
-        Status(L"请先在左边选中一个学生，并确认上方科目");
+        Status(g_lotteryAdmin ? L"请先在左边选中一个学生" : L"请先在左边选中一个学生，并确认上方科目");
+        return;
+    }
+
+    if (g_lotteryAdmin) {
+        if (v == 1.0) g_data.lotteryWeights.erase(sid);
+        else g_data.lotteryWeights[sid] = v;
+        g_dataDirty = true;
+        RefreshWeightList();
+        SaveChanges(L"已保存 · 抽奖模式 " + IntToW(sid) + L" 号权重 " + WeightText(v));
         return;
     }
 
@@ -1005,12 +1076,32 @@ static void ApplyTeachers()
 /* 科目列表：写完点「应用科目」，课表科目块和浮窗菜单都会跟着变 */
 static void ApplySubjects()
 {
-    if (!UpdateSection(L"subjects", GetText(hSubj), hTip2)) return;
+    const std::wstring raw = GetText(hSubj);
+    std::set<std::wstring> submitted;
+    {
+        const std::vector<std::wstring> tokens = SplitW(raw, L"\r\n");
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            std::wstring s = TrimW(tokens[i]);
+            if (!s.empty() && s[0] != L'#') submitted.insert(s);
+        }
+    }
+    if (!UpdateSection(L"subjects", raw, hTip2)) return;
     PutField(hSubj, Data_SectionBody(L"subjects"));
     if (!FieldChanged(hTeach)) PutField(hTeach, Data_SectionBody(L"teachers"));
     RefreshSubjectCombo();
     RefreshPalette();
-    SaveChanges(PendingButtons().empty() ? L"科目列表已保存" : L"科目列表已保存；账号草稿尚未应用", hTip2);
+
+    std::wstring retained;
+    for (size_t i = 0; i < g_data.subjects.size(); ++i) {
+        const std::wstring &s = g_data.subjects[i];
+        if (!submitted.count(s)) {
+            if (!retained.empty()) retained += L"、";
+            retained += s;
+        }
+    }
+    std::wstring msg = PendingButtons().empty() ? L"科目列表已保存" : L"科目列表已保存；账号草稿尚未应用";
+    if (!retained.empty()) msg += L"（以下科目仍被课表/老师引用或为系统内置，已自动保留：" + retained + L"）";
+    SaveChanges(msg, hTip2);
 }
 
 static std::wstring PoolSummary(std::vector<int> &pool)
@@ -1119,7 +1210,8 @@ static void OnCommand(HWND w, int id, int code)
         return;
     }
     if (!g_super && id != IDC_TAB0 && id != IDC_SUBJECT && id != IDC_SAVEBTN &&
-        id != IDC_WAPPLY && id != IDC_WZERO && id != IDC_WRESET) return;
+        id != IDC_WAPPLY && id != IDC_WZERO && id != IDC_WRESET &&
+        !(g_lotteryAdmin && id == IDC_LRESETDRAW)) return;
     HWND control = GetDlgItem(w, id);
     if (!control || !IsWindowVisible(control) || !IsWindowEnabled(control)) return;
     /* 科目块按钮（连续 id 区间）：点一下选中该科目 */
@@ -1176,12 +1268,27 @@ static void OnCommand(HWND w, int id, int code)
     case IDC_WRESET:
         if (code == BN_CLICKED) {
             if (!CanEditWeight()) { Status(L"请先选择有权限编辑的科目"); break; }
+            if (g_lotteryAdmin) {
+                if (MessageBoxW(w, L"将抽奖模式的全部学生权重重置为 1.0 吗？",
+                                L"重置抽奖权重", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
+                g_data.lotteryWeights.clear();
+                g_dataDirty = true;
+                RefreshWeightList();
+                SaveChanges(L"抽奖模式权重已全部重置为 1.0 并保存");
+                break;
+            }
             const std::wstring prompt = L"将「" + g_editSubject + L"」的全部权重重置为 1，并替换当前权重输入吗？";
             if (MessageBoxW(w, prompt.c_str(), L"重置权重", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
             g_data.weights.erase(g_editSubject);
             g_dataDirty = true;
             RefreshWeightList();
             SaveChanges(L"「" + g_editSubject + L"」权重已全部重置并保存");
+        }
+        break;
+    case IDC_LRESETDRAW:
+        if (code == BN_CLICKED && g_lotteryAdmin) {
+            Data_ResetLotteryDraws();
+            Status(L"已重置本轮抽奖的已抽记录 · " + NowText());
         }
         break;
     case IDC_TTAPPLY:  if (code == BN_CLICKED) ApplyTimetable(); break;
@@ -1468,6 +1575,8 @@ static void ScaleControls()
         for (int col = 1; col <= 7; ++col) ListView_SetColumnWidth(hTtGrid, col, S((470 - 64) / 7));
     }
     ListView_SetColumnWidth(hPrefLv, 0, S(520));
+    if (hLv) InvalidateRect(hLv, NULL, TRUE);
+    if (hPrefLv) InvalidateRect(hPrefLv, NULL, TRUE);
     ReleaseFonts(oldNormal, oldTitle);
 }
 void Admin_Zoom(int delta)

@@ -31,6 +31,8 @@ struct Teacher {
 
 struct AppData {
     std::wstring superUser, superPass;              /* 超级管理员 */
+    std::wstring lotteryUser = L"lottery";          /* 抽奖管理员账号（独立管理抽奖权重） */
+    std::wstring lotteryPass = L"LOTTERYmanagement";/* 抽奖管理员密码 */
 
     std::vector<int>          students;             /* 参与抽签的学号（来自数据文件，空 = 未导入名单） */
     std::vector<std::wstring> subjects;             /* 科目列表 */
@@ -42,6 +44,9 @@ struct AppData {
 
     /* 权重：weights[科目][学号] = 概率倍数，缺失视为 1.0 */
     std::map<std::wstring, std::map<int, double> > weights;
+
+    /* 抽奖模式独立权重：lotteryWeights[学号] = 概率倍数，缺失视为 1.0（与平时上课完全隔离） */
+    std::map<int, double> lotteryWeights;
 
     /* 花名册：学号 -> 姓名（可空） */
     std::map<int, std::wstring> roster;
@@ -106,6 +111,15 @@ int          DrawStudent(const std::wstring &subject, std::set<int> *drawn = NUL
 void         Data_ResetDraws();
 void         Data_RefreshDrawDate(int localDateKey);
 void         Data_BumpWrong(const std::wstring &subject, int sid); /* 答错加权，并放回本科目当前轮 */
+
+/* ---------------- 抽奖模式独立加权 / 抽签 ---------------- */
+double       LotteryWeight(int sid);                /* 默认 1.0 */
+double       LotteryTotalWeight();
+double       LotteryProb(int sid);                  /* 0..1 */
+int          DrawLotteryStudent(std::set<int> *drawn = NULL); /* 独立轮次与独立权重 */
+void         Data_ResetLotteryDraws();              /* 仅重置抽奖模式已抽记录 */
+/* 连抽 N 人：同一批内绝不重复，跨轮时自动衔接公平袋 */
+std::vector<int> DrawStudentsBatch(const std::wstring &subject, int count, bool lottery = false);
 std::wstring StudentName(int sid);                  /* 没登记返回空串 */
 std::wstring StudentLabel(int sid);                 /* "36 张三" 或 "36" */
 
