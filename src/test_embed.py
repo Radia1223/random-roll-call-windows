@@ -1,26 +1,20 @@
 # -*- coding: utf-8 -*-
-"""
-test_embed.py —— 固化版端到端测试（不参与正式构建）
-
-在临时目录编译控制台探针，从合成数据实际导出固化版，再复制到空目录启动。
-验证尾块、首次展开、外部数据优先级，以及再次启动不会修改固化版自身。
-"""
+# test_embed.py -- 固化版 / 固定版端到端测试（不参与正式构建）
+import os
 import pathlib
 import shutil
-import struct
 import subprocess
 import sys
-import os
 import tempfile
 
 SRC = pathlib.Path(__file__).resolve().parent
-MAGIC = b"CXHDATA1"
+MAGIC_V2 = b"CXHDATA2"
+MAGIC_LOCK2 = b"CXHLOCK2"
 
-# 一份"一眼就能认出来"的数据：5 个学号 + 一个自定义科目 + 花名册
 BODY = (
     "# 固化测试数据\r\n"
     "[super]\r\n"
-    "admin admin888\r\n"
+    "super_secret_admin SuperPass#2026\r\n"
     "\r\n"
     "[students]\r\n"
     "1 2 3 4 5\r\n"
@@ -46,9 +40,10 @@ BODY = (
     "\r\n"
     "[state]\r\n"
     "last 固化科\r\n"
+    "hide_ms 300000\r\n"
 ).encode("utf-8")
 
-PROBE = r'''
+PROBE = r"""
 #include "data.h"
 #include <stdio.h>
 #include <string.h>
@@ -59,34 +54,61 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "export") == 0) {
         if (!Data_Bootstrap(ExeDir())) return 3;
         std::wstring error;
-        if (Embed_ExportWithData(JoinPath(ExeDir(), L"snapshot.exe"), error)) return 0;
-        fprintf(stderr, "%s\n", WToUtf8(error).c_str());
-        return 4;
+        if (!Embed_ExportWithData(JoinPath(ExeDir(), L"snapshot.exe"), error, false)) {
+            fprintf(stderr, "export snapshot failed: %s\n", WToUtf8(error).c_str());
+            return 4;
+        }
+        if (!Embed_ExportWithData(JoinPath(ExeDir(), L"fixed.exe"), error, true)) {
+            fprintf(stderr, "export fixed failed: %s\n", WToUtf8(error).c_str());
+            return 5;
+        }
+        return 0;
     }
-    bool first = strcmp(argv[1], "expand") == 0;
-    if (!first && strcmp(argv[1], "reload") != 0) return 2;
-    if (!Data_Bootstrap()) return 5;
-    return g_data.students == std::vector<int>{1, 2, 3, 4, 5} && IsSubjectKnown(L"固化科") &&
-           SubjectWeight(L"固化科", 3) == 5.0 && StudentName(3) == (first ? L"样本 三" : L"磁盘 三") ? 0 : 6;
+    if (strcmp(argv[1], "embed_save") == 0) {
+        if (!Data_Bootstrap()) return 10;
+        if (!g_embeddedMode || g_superLocked) return 11;
+        if (SubjectWeight(L"固化科", 3) != 5.0 || StudentName(3) != L"样本 三") return 12;
+        g_data.weights[L"固化科"][3] = 7.5;
+        if (!Data_Save()) return 13;
+        g_data.weights[L"固化科"][2] = 3.0;
+        if (!Data_Save()) return 14;
+        return 0;
+    }
+    if (strcmp(argv[1], "embed_verify") == 0) {
+        if (!Data_Bootstrap()) return 20;
+        if (!g_embeddedMode || g_superLocked) return 21;
+        return (SubjectWeight(L"固化科", 3) == 7.5 && SubjectWeight(L"固化科", 2) == 3.0) ? 0 : 22;
+    }
+    if (strcmp(argv[1], "fixed_verify") == 0) {
+        if (!Data_Bootstrap()) return 30;
+        if (!g_embeddedMode || !g_superLocked) return 31;
+        std::wstring err;
+        if (Data_UpdateAccounts(L"hacker", L"newpass", L"t1 123456 测试老师 固化科", &err)) return 32;
+        if (Data_UpdateSection(L"super", L"hacker newpass", &err)) return 33;
+        if (!Data_UpdateAccounts(g_data.superUser, g_data.superPass, L"t2 654321 新老师 固化科", &err)) return 34;
+        if (!Data_Save()) return 35;
+        if (!Embed_ExportWithData(JoinPath(ExeDir(), L"reexport.exe"), err, false)) return 36;
+        return 0;
+    }
+    return 2;
 }
-'''
+"""
 
 
 def main():
     if os.name != "nt":
-        print("SKIP: 固化版探针需要原生 Windows")
+        print("SKIP: 固化版/固定版探针需要原生 Windows")
         return 0
     requested = os.environ.get("CXX")
     compiler = shutil.which(requested) if requested else (
         shutil.which("g++") or shutil.which("x86_64-w64-mingw32-g++") or shutil.which("i686-w64-mingw32-g++"))
     if not compiler:
-        print("SKIP: 未找到 MinGW C++ 编译器，不运行预制 exe")
+        print("SKIP: 未找到 MinGW C++ 编译器")
         return 0
     with tempfile.TemporaryDirectory(prefix="rollcall-embed-") as temp:
         root = pathlib.Path(temp).resolve()
-        source, clean = root / "source", root / "clean"
-        source.mkdir()
-        clean.mkdir()
+        source, clean_emb, clean_fix = root / "source", root / "emb", root / "fix"
+        source.mkdir(); clean_emb.mkdir(); clean_fix.mkdir()
         driver = root / "probe.cpp"
         driver.write_text(PROBE, encoding="utf-8")
         built = root / "probe.exe"
@@ -96,27 +118,36 @@ def main():
                        cwd=root, check=True, timeout=180)
         exporter = source / "probe.exe"
         shutil.copyfile(built, exporter)
-        filename = "chouxuehao-data.txt"
-        (source / filename).write_bytes(BODY)
+        (source / "chouxuehao-data.txt").write_bytes(BODY)
         subprocess.run([str(exporter), "export"], cwd=source, check=True, timeout=30)
-        exe = clean / "classroom.exe"
+
+        exe = clean_emb / "classroom.exe"
         shutil.copyfile(source / "snapshot.exe", exe)
         image = exe.read_bytes()
-        if len(image) < 12 or not image.endswith(MAGIC):
-            raise AssertionError("固化版缺少尾标")
-        length, = struct.unpack_from("<I", image, len(image) - 12)
-        if not 0 < length <= len(image) - 12 or "固化科".encode() not in image[-12-length:-12]:
-            raise AssertionError("固化数据长度或内容异常")
-        subprocess.run([str(exe), "expand"], cwd=clean, check=True, timeout=30)
-        config = clean / filename
-        expanded = config.read_bytes()
-        if not expanded.startswith(b"\xef\xbb\xbf") or "样本 三" not in expanded.decode("utf-8-sig"):
-            raise AssertionError("未将内嵌样本展开为 UTF-8 数据文件")
-        config.write_bytes(BODY.replace("样本 三".encode(), "磁盘 三".encode()))
-        subprocess.run([str(exe), "reload"], cwd=clean, check=True, timeout=30)
-        if exe.read_bytes() != image:
-            raise AssertionError("再次启动修改了固化版自身")
-    print("EMBED_ROUNDTRIP_PASS")
+        if not image.endswith(MAGIC_V2):
+            raise AssertionError("固化版缺少 CXHDATA2 尾标")
+        if b"SuperPass#2026" in image:
+            raise AssertionError("固化版内嵌数据未混淆，泄露了明文密码")
+        subprocess.run([str(exe), "embed_save"], cwd=clean_emb, check=True, timeout=30)
+        if (clean_emb / "chouxuehao-data.txt").exists():
+            raise AssertionError("固化版不应生成 chouxuehao-data.txt")
+        names = sorted(p.name for p in clean_emb.iterdir())
+        if names != ["classroom.exe", "classroom.exe.bak"]:
+            raise AssertionError("固化版目录文件超出预期: %s" % (names,))
+        subprocess.run([str(exe), "embed_verify"], cwd=clean_emb, check=True, timeout=30)
+
+        fexe = clean_fix / "locked.exe"
+        shutil.copyfile(source / "fixed.exe", fexe)
+        if not fexe.read_bytes().endswith(MAGIC_LOCK2):
+            raise AssertionError("固定版缺少 CXHLOCK2 尾标")
+        subprocess.run([str(fexe), "fixed_verify"], cwd=clean_fix, check=True, timeout=30)
+        if (clean_fix / "chouxuehao-data.txt").exists():
+            raise AssertionError("固定版不应生成 chouxuehao-data.txt")
+        reexp = clean_fix / "reexport.exe"
+        if not reexp.read_bytes().endswith(MAGIC_LOCK2):
+            raise AssertionError("从固定版再次导出后丢失了超管锁定")
+
+    print("EMBED_AND_FIXED_ROUNDTRIP_PASS")
     return 0
 
 

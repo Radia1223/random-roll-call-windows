@@ -970,7 +970,7 @@ static void DrawStackCard(Graphics &g, int index, int count, const ResultCard &c
             }
         } else if (!card.drawing && card.sid == 0) {
             SolidBrush eb(Color(230, 255, 200, 200));
-            g.DrawString(L"无可抽学生 · 请检查名单和本科权重", -1, g_fontTiny,
+            g.DrawString(L"无可抽学生 · 请先导入花名册或名单", -1, g_fontTiny,
                          RectF(ax, y + S(48.0f), rw, S(30.0f)), &sf, &eb);
         }
         return;

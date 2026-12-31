@@ -36,9 +36,16 @@ static const int kLegacyTableS[116] = {
 AppData      g_data;
 std::wstring g_dataPath;
 bool         g_dataFromFile = false;
+bool         g_embeddedMode = false;
+bool         g_superLocked  = false;
 bool         g_dataDirty    = false;
 bool         g_adminOpen    = false;
 std::wstring g_lastDataError;
+
+static std::wstring g_exePath;          /* 固化/固定版启动时捕获的自身 exe 全路径 */
+static bool         g_selfMovedToBak = false;
+static std::wstring g_lockedSuperUser;  /* 固定版锁定的超管账号 */
+static std::wstring g_lockedSuperPass;  /* 固定版锁定的超管密码 */
 
 static FILETIME g_loadedWriteTime    = {};
 static DWORD    g_loadedFileSizeLow  = 0;
@@ -67,7 +74,24 @@ static void RecordLoadedStamp(const std::wstring &path)
     g_hasFailedStamp = false;
 }
 
-static const char kMagic[8] = { 'C','X','H','D','A','T','A','1' };
+enum class InlineKind { None, LegacyV1, EmbeddedV2, LockedV2 };
+static const char kMagicV1[8]    = { 'C','X','H','D','A','T','A','1' };
+static const char kMagicV2[8]    = { 'C','X','H','D','A','T','A','2' };
+static const char kMagicLock2[8] = { 'C','X','H','L','O','C','K','2' };
+
+/* 内嵌数据流式混淆（可逆 XOR 密钥流）：防止学生用记事本打开 exe / .bak 窥看密码与权重 */
+static void TransformInlinePayload(std::string &data)
+{
+    unsigned long long state = 0x5A3C9E17B4D28F61ULL ^ ((unsigned long long)data.size() * 0x9E3779B97F4A7C15ULL);
+    for (size_t i = 0; i < data.size(); ++i) {
+        state += 0x9E3779B97F4A7C15ULL;
+        unsigned long long z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        data[i] = static_cast<char>(static_cast<unsigned char>(data[i]) ^ static_cast<unsigned char>(z & 0xFFu));
+    }
+}
 
 static std::mt19937 MakeDrawRng()
 {
@@ -266,7 +290,7 @@ double SubjectWeight(const std::wstring &subject, int sid)
     std::map<int, double>::iterator jt = it->second.find(sid);
     if (jt == it->second.end()) return 1.0;      /* 没设过 = 1.0 */
     double w = jt->second;
-    return (w < 0) ? 0.0 : w;
+    return (w < 1.0) ? 1.0 : w;
 }
 
 /* ---- 抽签池：花名册里有名字的才参与抽签/显示/占权重 ---- */
@@ -373,7 +397,7 @@ double LotteryWeight(int sid)
     std::map<int, double>::const_iterator it = g_data.lotteryWeights.find(sid);
     if (it == g_data.lotteryWeights.end()) return 1.0;
     double w = it->second;
-    return (w < 0.0) ? 0.0 : w;
+    return (w < 1.0) ? 1.0 : w;
 }
 
 double LotteryTotalWeight()
@@ -709,22 +733,30 @@ void Data_Normalize()
         }
     }
 
-    /* 清掉权重里非 1.0 之外无意义的项：保留，但去掉空科目 */
+    /* 权值不得低于 1.0：清掉空科目，<= 1.0 的冗余/旧数据项还原为默认 1.0 */
     std::map<std::wstring, std::map<int, double> > clean;
     for (std::map<std::wstring, std::map<int, double> >::iterator it = g_data.weights.begin();
          it != g_data.weights.end(); ++it) {
-        if (it->first.empty() || it->second.empty()) continue;
-        clean[it->first] = it->second;
+        if (it->first.empty()) continue;
+        std::map<int, double> subMap;
+        for (std::map<int, double>::iterator jt = it->second.begin(); jt != it->second.end(); ++jt) {
+            if (jt->first > 0 && jt->second > 1.0) subMap[jt->first] = jt->second;
+        }
+        if (!subMap.empty()) clean[it->first].swap(subMap);
     }
     g_data.weights.swap(clean);
 
     std::map<int, double> cleanLottery;
     for (std::map<int, double>::iterator it = g_data.lotteryWeights.begin();
          it != g_data.lotteryWeights.end(); ++it) {
-        if (it->first > 0) cleanLottery[it->first] = it->second < 0.0 ? 0.0 : it->second;
+        if (it->first > 0 && it->second > 1.0) cleanLottery[it->first] = it->second;
     }
     g_data.lotteryWeights.swap(cleanLottery);
 
+    if (g_superLocked && !g_lockedSuperUser.empty() && !g_lockedSuperPass.empty()) {
+        g_data.superUser = g_lockedSuperUser;
+        g_data.superPass = g_lockedSuperPass;
+    }
     if (g_data.superUser.empty()) g_data.superUser = L"admin";
     if (g_data.superPass.empty()) g_data.superPass = L"admin888";
     if (g_data.lotteryUser.empty()) g_data.lotteryUser = L"lottery";
@@ -734,18 +766,24 @@ void Data_Normalize()
 /* =====================================================================
    6) 文本格式：序列化 / 解析
    ===================================================================== */
-bool Data_ParseWeight(const std::wstring &text, double &weight)
+static bool ParseWeightRange(const std::wstring &text, double &weight, bool allowLegacyBelowOne)
 {
     const std::wstring token = TrimW(text);
     std::wistringstream input(token);
     input.imbue(std::locale::classic());
     double value = 0.0;
-    if (!(input >> std::noskipws >> value) || !input.eof() || !(value >= 0.0 && value <= 100.0))
+    const double minVal = allowLegacyBelowOne ? 0.0 : 1.0;
+    if (!(input >> std::noskipws >> value) || !input.eof() || !(value >= minVal && value <= 100.0))
         return false;
     if (value == 0.0 && token.find_first_of(L"123456789") < token.find_first_of(L"eE"))
         return false;
-    weight = value == 0.0 ? 0.0 : value;
+    weight = (value < 1.0) ? 1.0 : value;
     return true;
+}
+
+bool Data_ParseWeight(const std::wstring &text, double &weight)
+{
+    return ParseWeightRange(text, weight, false);
 }
 
 std::wstring WeightText(double value)
@@ -844,7 +882,7 @@ static std::wstring SerializeText()
     out += L"\n";
 
     out += L"[weights]\n";
-    out += L"# 科目 学号 权重（1=正常，2=两倍概率，0=不抽）\n";
+    out += L"# 科目 学号 权重（1=正常，2=两倍概率，权重不得低于 1）\n";
     for (std::map<std::wstring, std::map<int, double> >::iterator it = g_data.weights.begin();
          it != g_data.weights.end(); ++it) {
         for (std::map<int, double>::iterator jt = it->second.begin(); jt != it->second.end(); ++jt) {
@@ -854,7 +892,7 @@ static std::wstring SerializeText()
     out += L"\n";
 
     out += L"[lottery_weights]\n";
-    out += L"# 抽奖模式独立权重：学号 权重（默认 1=均等，2=两倍概率，0=不参与抽奖）\n";
+    out += L"# 抽奖模式独立权重：学号 权重（默认 1=均等，2=两倍概率，权重不得低于 1）\n";
     for (std::map<int, double>::iterator it = g_data.lotteryWeights.begin();
          it != g_data.lotteryWeights.end(); ++it) {
         out += IntToW(it->first) + L" " + WeightText(it->second) + L"\n";
@@ -1193,13 +1231,15 @@ static bool ReadSection(AppData &target, const std::wstring &section, const std:
             int sid = 0;
             double weight = 0.0;
             if (fields.size() != 3 || !SubjectWord(fields[0]) || !ParseNonnegativeInt(fields[1], sid) ||
-                sid == 0 || !Data_ParseWeight(fields[2], weight)) return bad(L"格式：科目 正整数学号 权重（0 到 100 的有限数值）");
+                sid == 0 || !ParseWeightRange(fields[2], weight, legacy))
+                return bad(L"格式：科目 正整数学号 权重（1 到 100 的有限数值，不得低于 1）");
             if (!part.weights[fields[0]].emplace(sid, weight).second) return bad(L"同一科目、学号的权重重复");
         } else if (section == L"lottery_weights") {
             int sid = 0;
             double weight = 0.0;
             if (fields.size() != 2 || !ParseNonnegativeInt(fields[0], sid) ||
-                sid == 0 || !Data_ParseWeight(fields[1], weight)) return bad(L"格式：正整数学号 权重（0 到 100 的有限数值）");
+                sid == 0 || !ParseWeightRange(fields[1], weight, legacy))
+                return bad(L"格式：正整数学号 权重（1 到 100 的有限数值，不得低于 1）");
             if (!part.lotteryWeights.emplace(sid, weight).second) return bad(L"同一学号的抽奖权重重复");
         } else if (section == L"state") {
             if (fields.size() != 2) return bad(L"每行需要一个设置名和一个值");
@@ -1243,6 +1283,8 @@ bool Data_UpdateSection(const std::wstring &section, const std::wstring &body, s
 {
     if (error) error->clear();
     if (!KnownSection(section)) return SectionError(error, section, 1, L"不支持的数据段");
+    if (g_superLocked && section == L"super")
+        return SectionError(error, L"super", 1, L"当前为固定版，超级管理员账号和密码已永久锁定，不可更改");
     const auto lines = TextLines(body);
     if (!ReadSection(g_data, section, lines, 0, lines.size(), false, error)) return false;
     Data_Normalize();
@@ -1254,13 +1296,15 @@ bool Data_UpdateAccounts(const std::wstring &user, const std::wstring &pass,
                          const std::wstring &teachers, std::wstring *error)
 {
     if (error) error->clear();
+    if (g_superLocked && (user != g_lockedSuperUser || pass != g_lockedSuperPass))
+        return SectionError(error, L"super", 1, L"当前为固定版，超级管理员账号和密码已永久锁定，不可更改");
     if (!LeadingWord(user) || !ConfigWord(pass))
         return SectionError(error, L"super", 1, L"账号和密码不能为空或含空白，账号不能以 # 或 [ 开头");
     if (user == g_data.lotteryUser)
         return SectionError(error, L"super", 1, L"超级管理员账号不能与抽奖管理员账号相同");
     AppData accounts;
-    accounts.superUser = user;
-    accounts.superPass = pass;
+    accounts.superUser = g_superLocked ? g_lockedSuperUser : user;
+    accounts.superPass = g_superLocked ? g_lockedSuperPass : pass;
     accounts.lotteryUser = g_data.lotteryUser;
     accounts.lotteryPass = g_data.lotteryPass;
     const auto lines = TextLines(teachers);
@@ -1630,8 +1674,38 @@ static bool AdoptDiskImage(const std::wstring &path, std::string &raw, AppData &
     return !needsSave || Data_Save();
 }
 
+static bool ReadStoreSnapshot(const std::wstring &module, std::string &image, InlineKind *kindOut = NULL);
+static bool SaveInlineToExe();
+
 bool Data_Load()
 {
+    if (g_embeddedMode) {
+        const std::wstring target = g_exePath.empty() ? StoreModulePath() : g_exePath;
+        std::string image;
+        InlineKind kind = InlineKind::None;
+        if (target.empty() || !ReadStoreSnapshot(target, image, &kind) || image.empty()) {
+            g_lastDataError = L"无法从当前固化版/固定版 exe 读取内嵌数据";
+            return false;
+        }
+        AppData decoded{};
+        bool needsSave = false;
+        if (!DecodeStore(image, decoded, needsSave)) return false;
+        const bool locked = g_superLocked || (kind == InlineKind::LockedV2);
+        g_data = std::move(decoded);
+        g_superLocked = locked;
+        if (locked) {
+            if (g_lockedSuperUser.empty()) g_lockedSuperUser = g_data.superUser;
+            if (g_lockedSuperPass.empty()) g_lockedSuperPass = g_data.superPass;
+            g_data.superUser = g_lockedSuperUser;
+            g_data.superPass = g_lockedSuperPass;
+        }
+        Data_Normalize();
+        g_dataFromFile = false;
+        g_dataDirty = false;
+        g_lastDataError.clear();
+        Data_ResetDraws();
+        return true;
+    }
     const std::wstring path = StoreFullPath(g_dataPath);
     std::string raw;
     AppData decoded{};
@@ -1650,7 +1724,7 @@ bool Data_Load()
 
 bool Data_ReloadIfChanged()
 {
-    if (g_dataPath.empty() || g_dataDirty || g_adminOpen) return false;
+    if (g_embeddedMode || g_dataPath.empty() || g_dataDirty || g_adminOpen) return false;
     FILETIME mtime = {};
     DWORD szLow = 0, szHigh = 0;
     if (!QueryFileStamp(g_dataPath, mtime, szLow, szHigh)) return false;
@@ -1673,6 +1747,7 @@ bool Data_ReloadIfChanged()
 static bool WriteActiveStore(bool createOnly)
 {
     g_lastDataError.clear();
+    if (g_embeddedMode) return SaveInlineToExe();
     const std::wstring path = StoreFullPath(g_dataPath);
     StoreHandle lock;
     if (path.empty() || !LockStoreWriter(path, lock)) {
@@ -1918,36 +1993,55 @@ static bool StoreSeek(HANDLE file, LONGLONG offset)
     return SetFilePointerEx(file, position, NULL, FILE_BEGIN) != FALSE;
 }
 
-static bool StoreImageLayout(HANDLE file, LONGLONG &baseBytes, DWORD &snapshotBytes)
+static bool MatchMagic(const char *buf, const char *magic)
 {
+    for (size_t i = 0; i < 8; ++i)
+        if (buf[i] != magic[i]) return false;
+    return true;
+}
+
+static bool StoreImageLayout(HANDLE file, LONGLONG &baseBytes, DWORD &snapshotBytes, InlineKind *kindOut = NULL)
+{
+    if (kindOut) *kindOut = InlineKind::None;
     LARGE_INTEGER size;
     char trailer[12];
     if (!GetFileSizeEx(file, &size) || size.QuadPart < 12 || !StoreSeek(file, size.QuadPart - 12) ||
         !StoreReadExact(file, trailer, sizeof(trailer))) return false;
     baseBytes = size.QuadPart;
     snapshotBytes = 0;
-    for (size_t index = 0; index < sizeof(kMagic); ++index)
-        if (trailer[4 + index] != kMagic[index]) return true;
+    InlineKind kind = InlineKind::None;
+    if (MatchMagic(trailer + 4, kMagicV1))         kind = InlineKind::LegacyV1;
+    else if (MatchMagic(trailer + 4, kMagicV2))    kind = InlineKind::EmbeddedV2;
+    else if (MatchMagic(trailer + 4, kMagicLock2)) kind = InlineKind::LockedV2;
+    else return true;
+
     DWORD length = 0;
     for (unsigned index = 0; index < 4; ++index) length |= (DWORD)(unsigned char)trailer[index] << (8 * index);
     if (!length || length > kStoreLimit || (LONGLONG)length + 12 >= baseBytes) return false;
     baseBytes -= length + 12;
     snapshotBytes = length;
+    if (kindOut) *kindOut = kind;
     return true;
 }
 
-static bool ReadStoreSnapshot(const std::wstring &module, std::string &image)
+static bool ReadStoreSnapshot(const std::wstring &module, std::string &image, InlineKind *kindOut)
 {
     image.clear();
+    if (kindOut) *kindOut = InlineKind::None;
     StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
     LONGLONG baseBytes;
     DWORD length;
-    if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, length)) return false;
+    InlineKind kind = InlineKind::None;
+    if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, length, &kind)) return false;
     image.resize(length);
     bool ok = !length || (StoreSeek(input.value, baseBytes) && StoreReadExact(input.value, &image[0], length));
     if (!input.Close() || !ok) { image.clear(); return false; }
+    if (kind == InlineKind::EmbeddedV2 || kind == InlineKind::LockedV2) {
+        TransformInlinePayload(image);
+    }
+    if (kindOut) *kindOut = kind;
     return true;
 }
 
@@ -2052,6 +2146,12 @@ bool Data_Bootstrap(const std::wstring &directory)
     g_verifiedPath.clear();
     g_verifiedImage.clear();
     g_lastDataError.clear();
+    g_embeddedMode = false;
+    g_superLocked = false;
+    g_selfMovedToBak = false;
+    g_exePath.clear();
+    g_lockedSuperUser.clear();
+    g_lockedSuperPass.clear();
     g_hasLoadedStamp = false;
     g_hasFailedStamp = false;
 
@@ -2071,7 +2171,38 @@ bool Data_Bootstrap(const std::wstring &directory)
             return false;
         }
         dir = module.substr(0, slash + 1);
+
+        /* 优先检测自身是否携带内嵌快照（固化版 / 固定版）：
+           固化版与固定版始终以单 exe 运行并直接写回自身（顶多生成 .bak），绝不生成明文 txt */
+        std::string inlineImage;
+        InlineKind inlineKind = InlineKind::None;
+        if (ReadStoreSnapshot(module, inlineImage, &inlineKind) && !inlineImage.empty()) {
+            AppData decoded{};
+            bool needsSave = false;
+            if (!DecodeStore(inlineImage, decoded, needsSave)) return false;
+            const bool locked = (inlineKind == InlineKind::LockedV2);
+            g_data = std::move(decoded);
+            g_embeddedMode = true;
+            g_superLocked = locked;
+            if (locked) {
+                g_lockedSuperUser = g_data.superUser;
+                g_lockedSuperPass = g_data.superPass;
+            }
+            Data_Normalize();
+            g_exePath = module;
+            g_dataPath = module;
+            g_dataFromFile = false;
+            g_dataDirty = needsSave;
+            Data_ResetDraws();
+            if (needsSave) {
+                /* 兼容旧快照自动补齐早读节次后尝试写回自身；若目录只读也不阻断启动 */
+                (void)SaveInlineToExe();
+                g_dataDirty = false;
+            }
+            return true;
+        }
     }
+
     const std::wstring filename = L"chouxuehao-data.txt";
     const std::wstring source = JoinPath(dir, filename);
     DWORD attributes;
@@ -2094,12 +2225,10 @@ bool Data_Bootstrap(const std::wstring &directory)
             g_lastDataError = L"无法读取同目录数据文件（可能被占用）";
             return false;
         }
-    } else if (!isolated && !ReadStoreSnapshot(module, image)) {
-        image.clear(); /* 读自身尾部快照失败时不阻塞启动，按无内嵌快照回退默认数据 */
     }
     AppData decoded{};
     bool needsSave = false;
-    if ((sibling || !image.empty()) && !DecodeStore(image, decoded, needsSave)) return false;
+    if (sibling && !DecodeStore(image, decoded, needsSave)) return false;
 
     auto tryCache = [&](std::wstring &destOut) -> int {
         std::wstring cache;
@@ -2121,7 +2250,7 @@ bool Data_Bootstrap(const std::wstring &directory)
         int st = tryCache(destination);
         if (st == 1) return true;
         if (st < 0) {
-            if (sibling || !image.empty() || isolated) return false;
+            if (sibling || isolated) return false;
             Data_SeedDefaults(decoded);
             g_data = std::move(decoded);
             g_dataPath = source;
@@ -2137,7 +2266,7 @@ bool Data_Bootstrap(const std::wstring &directory)
         g_dataPath = destination;
         return AdoptDiskImage(destination, image, decoded, needsSave);
     }
-    if (image.empty()) Data_SeedDefaults(decoded);
+    Data_SeedDefaults(decoded);
     g_data = std::move(decoded);
     g_dataPath = destination;
     g_dataFromFile = false;
@@ -2154,97 +2283,167 @@ bool Data_Bootstrap(const std::wstring &directory)
             g_dataPath = cacheDest;
             if (SaveActiveStore(true)) return true;
         }
-        if (image.empty()) {
-            g_dataPath = source;
-            g_dataDirty = true;
-            return true;
-        }
+        g_dataPath = source;
+        g_dataDirty = true;
+        return true;
     }
     return false;
 }
 
 /* =====================================================================
-   8) 内嵌数据（固化版）
+   8) 内嵌数据（固化版 / 固定版：单 exe 自更新，不生成 txt，顶多保留 .bak）
    ===================================================================== */
-bool Embed_ReadInline(std::vector<char> &out)
+static bool WriteExeWithInlineData(const std::wstring &sourceExe, const std::wstring &destTempTarget,
+                                   bool lockSuper, StoreTemp &output, std::wstring &err)
 {
-    out.clear();
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(NULL, buf, MAX_PATH * 2 - 1);
-    buf[n] = 0;
-    std::wstring self = buf;
+    if (g_superLocked) {
+        lockSuper = true;
+        if (!g_lockedSuperUser.empty() && !g_lockedSuperPass.empty()) {
+            g_data.superUser = g_lockedSuperUser;
+            g_data.superPass = g_lockedSuperPass;
+        }
+    }
+    Data_Normalize();
 
-    HANDLE h = CreateFileW(self.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 12) { CloseHandle(h); return false; }
-
-    char tr[12];
-    LARGE_INTEGER pos;
-    pos.QuadPart = sz.QuadPart - 12;
-    DWORD rd = 0;
-    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
-    if (!ReadFile(h, tr, 12, &rd, NULL) || rd != 12) { CloseHandle(h); return false; }
-    for (int i = 0; i < 8; ++i)
-        if (tr[4 + i] != kMagic[i]) { CloseHandle(h); return false; }
-
-    unsigned int len = (unsigned char)tr[0]
-                     | ((unsigned int)(unsigned char)tr[1] << 8)
-                     | ((unsigned int)(unsigned char)tr[2] << 16)
-                     | ((unsigned int)(unsigned char)tr[3] << 24);
-    if (len == 0 || (long long)len + 12 > sz.QuadPart) { CloseHandle(h); return false; }
-
-    out.resize(len);
-    pos.QuadPart = sz.QuadPart - 12 - len;
-    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
-    rd = 0;
-    BOOL ok = ReadFile(h, &out[0], len, &rd, NULL);
-    CloseHandle(h);
-    if (!ok || rd != len) { out.clear(); return false; }
-    return true;
-}
-
-bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err)
-{
-    err.clear();
-    const std::wstring module = StoreModulePath();
-    const std::wstring destination = StoreFullPath(outPath);
-    const std::wstring selfKey = StorePathKey(module);
-    const std::wstring targetKey = StorePathKey(destination);
-    if (selfKey.empty() || targetKey.empty()) { err = L"无法确定导出路径"; return false; }
-    if (selfKey == targetKey) { err = L"不能覆盖正在运行的程序"; return false; }
-    StoreHandle input(CreateFileW(module.c_str(), GENERIC_READ,
+    StoreHandle input(CreateFileW(sourceExe.c_str(), GENERIC_READ,
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL));
-    LONGLONG baseBytes;
-    DWORD oldLength;
+    LONGLONG baseBytes = 0;
+    DWORD oldLength = 0;
     if (input.value == INVALID_HANDLE_VALUE || !StoreImageLayout(input.value, baseBytes, oldLength) || !StoreSeek(input.value, 0)) {
-        err = L"无法完整读取程序或原有快照"; return false;
+        err = L"无法完整读取程序或原有快照";
+        return false;
     }
     std::string body = SerializeUtf8();
-    if (body.empty() || body.size() > kStoreLimit - 3) { err = L"快照为空或超过大小限制"; return false; }
+    if (body.empty() || body.size() > kStoreLimit - 3) {
+        err = L"快照为空或超过大小限制";
+        return false;
+    }
+    TransformInlinePayload(body);
+
+    const char *magic = lockSuper ? kMagicLock2 : kMagicV2;
     char trailer[12];
     DWORD length = (DWORD)body.size();
     for (unsigned index = 0; index < 4; ++index) trailer[index] = (char)((length >> (8 * index)) & 0xff);
-    for (size_t index = 0; index < sizeof(kMagic); ++index) trailer[4 + index] = kMagic[index];
+    for (size_t index = 0; index < 8; ++index) trailer[4 + index] = magic[index];
 
-    StoreTemp output;
-    if (!output.Open(destination)) { err = L"无法在目标目录创建临时文件"; return false; }
+    if (!output.Open(destTempTarget)) {
+        err = L"无法在目标目录创建临时文件（请检查目录写权限）";
+        return false;
+    }
     char chunk[kStoreChunk];
     LONGLONG remaining = baseBytes;
     while (remaining > 0) {
         DWORD count = remaining > kStoreChunk ? kStoreChunk : (DWORD)remaining;
         if (!StoreReadExact(input.value, chunk, count) || !StoreWriteExact(output.file.value, chunk, count)) {
-            err = L"复制程序失败，目标文件未替换"; return false;
+            err = L"复制程序本体失败，目标文件未替换";
+            return false;
         }
         remaining -= count;
     }
-    if (!StoreWriteExact(output.file.value, body.data(), body.size()) || !StoreWriteExact(output.file.value, trailer, sizeof(trailer)) ||
-        !output.Seal((ULONGLONG)baseBytes + body.size() + sizeof(trailer)) || !input.Close()) {
-        err = L"快照未能完整写入，目标文件未替换"; return false;
+    if (!StoreWriteExact(output.file.value, body.data(), body.size()) ||
+        !StoreWriteExact(output.file.value, trailer, sizeof(trailer)) ||
+        !output.Seal((ULONGLONG)baseBytes + body.size() + sizeof(trailer)) ||
+        !input.Close()) {
+        err = L"快照未能完整写入，目标文件未替换";
+        return false;
     }
-    if (!output.Publish(destination, true)) { err = L"无法替换目标文件，请检查权限或占用情况"; return false; }
+    return true;
+}
+
+static bool SaveInlineToExe()
+{
+    const std::wstring target = g_exePath.empty() ? StoreModulePath() : g_exePath;
+    if (target.empty()) {
+        g_lastDataError = L"无法确定当前程序路径";
+        return false;
+    }
+    StoreHandle lock;
+    if (!LockStoreWriter(target, lock)) {
+        g_lastDataError = L"无法获取写入锁（请检查程序所在目录写权限）";
+        return false;
+    }
+
+    const std::wstring backupPath = target + L".bak";
+    const std::wstring sourceExe = FileExists(target) ? target : backupPath;
+    StoreTemp fresh;
+    std::wstring err;
+    if (!WriteExeWithInlineData(sourceExe, target, g_superLocked, fresh, err)) {
+        g_lastDataError = err;
+        return false;
+    }
+
+    if (!g_selfMovedToBak) {
+        /* Windows 允许重命名正在运行的 exe：先将当前运行镜像移至 .bak，再将新版 exe 落位到原路径 */
+        DWORD bakAttrs = GetFileAttributesW(backupPath.c_str());
+        if (bakAttrs != INVALID_FILE_ATTRIBUTES && (bakAttrs & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(backupPath.c_str(), bakAttrs & ~FILE_ATTRIBUTE_READONLY);
+        bool movedSelf = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (MoveFileExW(target.c_str(), backupPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                movedSelf = true;
+                break;
+            }
+            DWORD e = GetLastError();
+            if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED) break;
+            Sleep(20);
+        }
+        if (!movedSelf) {
+            g_lastDataError = L"无法将运行中的固化版备份为 .bak（可能目录不可写或被安全软件拦截）";
+            return false;
+        }
+        if (!fresh.Publish(target, false)) {
+            /* 落位失败时立即回滚，保证原 exe 完好无损 */
+            MoveFileExW(backupPath.c_str(), target.c_str(), 0);
+            g_lastDataError = L"无法将更新后的固化版写入原路径，已回滚原程序";
+            return false;
+        }
+        g_selfMovedToBak = true;
+    } else {
+        /* 本次运行已完成过自迁移：运行镜像已在 .bak 中，原 exe 路径可直接安全覆盖 */
+        if (!fresh.Publish(target, true, true)) {
+            g_lastDataError = L"无法更新固化版 exe（可能被安全软件暂时占用）";
+            return false;
+        }
+    }
+
+    g_lastDataError.clear();
+    return true;
+}
+
+bool Embed_ReadInline(std::vector<char> &out)
+{
+    out.clear();
+    const std::wstring target = g_exePath.empty() ? StoreModulePath() : g_exePath;
+    if (target.empty()) return false;
+    std::string text;
+    InlineKind kind = InlineKind::None;
+    if (!ReadStoreSnapshot(target, text, &kind) || text.empty()) return false;
+    out.assign(text.begin(), text.end());
+    return true;
+}
+
+bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err, bool lockSuper)
+{
+    err.clear();
+    const std::wstring module = g_exePath.empty() ? StoreModulePath() : g_exePath;
+    const std::wstring destination = StoreFullPath(outPath);
+    const std::wstring selfKey = StorePathKey(module);
+    const std::wstring bakKey  = StorePathKey(module + L".bak");
+    const std::wstring targetKey = StorePathKey(destination);
+    if (selfKey.empty() || targetKey.empty()) { err = L"无法确定导出路径"; return false; }
+    if (selfKey == targetKey || (!bakKey.empty() && bakKey == targetKey)) {
+        err = L"不能覆盖正在运行的程序或其备份";
+        return false;
+    }
+
+    const std::wstring sourceExe = FileExists(module) ? module : (module + L".bak");
+    StoreTemp output;
+    if (!WriteExeWithInlineData(sourceExe, destination, lockSuper || g_superLocked, output, err))
+        return false;
+    if (!output.Publish(destination, true, true)) {
+        err = L"无法替换目标文件，请检查权限或占用情况";
+        return false;
+    }
     return true;
 }

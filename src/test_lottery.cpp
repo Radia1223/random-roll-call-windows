@@ -23,21 +23,23 @@ int main()
     Expect(g_data.lotteryPass == L"LOTTERYmanagement", "default lottery admin pass == LOTTERYmanagement");
     Expect(Data_UpdateSection(L"students", L"1 2 3 4"), "set students 1..4");
 
-    /* 课堂权重改动不应影响抽奖模式权重（默认全员 1.0） */
-    Expect(Data_UpdateSection(L"weights", L"数学 1 5\n数学 2 0"), "set classroom math weights");
+    /* 课堂权重改动不应影响抽奖模式权重（默认全员 1.0），且权值不得低于 1.0 */
+    Expect(!Data_UpdateSection(L"weights", L"数学 2 0.5"), "classroom weight < 1 rejected");
+    Expect(!Data_UpdateSection(L"lottery_weights", L"4 0"), "lottery weight == 0 rejected");
+    Expect(Data_UpdateSection(L"weights", L"数学 1 5\n数学 2 2"), "set classroom math weights");
     Expect(fabs(LotteryWeight(1) - 1.0) < 1e-9 && fabs(LotteryWeight(2) - 1.0) < 1e-9,
            "lottery weights remain 1.0 regardless of classroom weights");
     Expect(fabs(LotteryProb(1) - 0.25) < 1e-12, "lottery default prob == 1/4");
 
-    /* 抽奖权重 0 永不中，且轮次独立于课堂 */
-    Expect(Data_UpdateSection(L"lottery_weights", L"1 4\n4 0"), "set lottery weights 1->4, 4->0");
-    const std::set<int> eligible{1, 2, 3};
+    /* 抽奖权重独立于课堂，每轮覆盖全部学生 */
+    Expect(Data_UpdateSection(L"lottery_weights", L"1 4\n4 2"), "set lottery weights 1->4, 4->2");
+    const std::set<int> eligible{1, 2, 3, 4};
     int mathFirst = DrawStudent(L"数学", NULL);
     Expect(mathFirst >= 1 && mathFirst <= 4, "classroom draw works");
     for (int round = 0; round < 2; ++round) {
         std::set<int> seen;
         for (size_t i = 0; i < eligible.size(); ++i) seen.insert(DrawLotteryStudent(NULL));
-        Expect(seen == eligible, "lottery fair-bag covers all positive-weight candidates");
+        Expect(seen == eligible, "lottery fair-bag covers all candidates");
     }
 
     /* 连抽 N 人：单批内无重复、跨轮衔接正常、超过可用人数时不重复 */
@@ -47,8 +49,8 @@ int main()
         Expect(b1.size() == 2 && b1[0] != b1[1], "classroom batch draw of 2 returns 2 distinct students");
         std::vector<int> b2 = DrawStudentsBatch(L"数学", 2, false);
         Expect(b2.size() == 2 && b2[0] != b2[1], "second classroom batch draw returns 2 distinct students");
-        std::vector<int> lb = DrawStudentsBatch(L"通用", 5, true);
-        Expect(lb.size() == 3, "lottery batch draw caps at 3 positive-weight students without duplicates");
+        std::vector<int> lb = DrawStudentsBatch(L"通用", 6, true);
+        Expect(lb.size() == 4, "lottery batch draw caps at 4 students without duplicates");
         std::set<int> lset(lb.begin(), lb.end());
         Expect(lset == eligible, "lottery batch draw contains exact eligible set");
     }
@@ -57,7 +59,7 @@ int main()
     Expect(Data_Save(), "Data_Save with lottery sections");
     g_data.lotteryWeights.clear();
     Expect(Data_Load(), "Data_Load round-trip");
-    Expect(fabs(LotteryWeight(1) - 4.0) < 1e-9 && fabs(LotteryWeight(4) - 0.0) < 1e-9,
+    Expect(fabs(LotteryWeight(1) - 4.0) < 1e-9 && fabs(LotteryWeight(4) - 2.0) < 1e-9,
            "lottery weights survived Data_Save / Data_Load");
 
     /* UI 验证：lottery 账号登录仅开放抽奖加权，且隔离课堂页签 */

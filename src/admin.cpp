@@ -35,7 +35,7 @@ enum {
     IDC_SLOTS = 1050, IDC_TT, IDC_TTAPPLY, IDC_TIP1,
     IDC_SU = 1055, IDC_SP, IDC_TEACH, IDC_TAPPLY, IDC_TIP2,
     IDC_ROSTER = 1060, IDC_RIMPORT, IDC_RAPPLY, IDC_TIP3,
-    IDC_INFO = 1070, IDC_SAVENOW, IDC_RELOAD, IDC_EXPORT, IDC_OPENDIR, IDC_TIP4,
+    IDC_INFO = 1070, IDC_SAVENOW, IDC_RELOAD, IDC_EXPORT, IDC_OPENDIR, IDC_TIP4, IDC_EXPORTLOCKED,
     IDC_TTGRID = 1080, IDC_TTERASE, IDC_TTSEL, IDC_AUTORUN,
     IDC_SUBJ = 1090, IDC_SUBJAPPLY,
     IDC_PREFLV = 1100, IDC_PREFAPPLY, IDC_PREFTIP,
@@ -71,7 +71,7 @@ static HWND hSlots, hTtApply, hTip1;
 static HWND hSu, hSp, hTeach, hTApply, hTip2;
 static HWND hSubj = NULL, hSubjApply = NULL;   /* 科目列表编辑框 + 应用按钮（页2） */
 static HWND hRoster, hRImport, hRApply, hTip3;
-static HWND hInfo, hSaveNow, hReload, hExport, hOpenDir, hTip4;
+static HWND hInfo, hSaveNow, hReload, hExport, hExportLocked = NULL, hOpenDir, hTip4;
 
 /* 课表网格 + 科目块 */
 static HWND hTtGrid = NULL;                 /* ListView 网格（7 天 × 节次） */
@@ -319,7 +319,7 @@ static void BuildUI(HWND w)
         hWReset = Mk(w, L"BUTTON", L"该科目全部重置为 1.0", BS_PUSHBUTTON | WS_TABSTOP,
                      628, 186, 256, 30, IDC_WRESET, g_font);
         cPage[0].add(hWReset);
-        hWZero = Mk(w, L"BUTTON", L"选中学生设为 0（不抽他）", BS_PUSHBUTTON | WS_TABSTOP,
+        hWZero = Mk(w, L"BUTTON", L"选中学生重置为 1.0", BS_PUSHBUTTON | WS_TABSTOP,
                     628, 224, 256, 30, IDC_WZERO, g_font);
         cPage[0].add(hWZero);
         hLResetDraw = Mk(w, L"BUTTON", L"重置本轮抽奖已抽记录", BS_PUSHBUTTON | WS_TABSTOP,
@@ -327,10 +327,10 @@ static void BuildUI(HWND w)
         cPage[0].add(hLResetDraw);
         ShowWindow(hLResetDraw, SW_HIDE);
         hTip0 = Mk(w, L"STATIC",
-                   L"权重说明\r\n"
-                   L"1.0＝标准机会\r\n"
-                   L"2.0＝本轮里更早轮到他\r\n"
-                   L"0＝这节课不抽他\r\n"
+                   L"权重说明（不得低于 1.0）\r\n"
+                   L"1.0＝标准均等机会（最低值）\r\n"
+                   L"2.0＝本轮里抽中概率翻倍\r\n"
+                   L"范围：1.0 ～ 100.0\r\n"
                    L"\r\n"
                    L"公平袋模式：名单里每人进袋\r\n"
                    L"1 张，轮空一圈才会重抽，\r\n"
@@ -463,29 +463,32 @@ static void BuildUI(HWND w)
         hInfo = Mk(w, L"STATIC", L"", SS_LEFT | WS_BORDER, 16, 126, 868, 160, IDC_INFO, g_font);
         cPage[4].add(hInfo);
         hSaveNow = Mk(w, L"BUTTON", L"立即保存", BS_PUSHBUTTON | WS_TABSTOP,
-                      16, 296, 140, 34, IDC_SAVENOW, g_font);
+                      16, 296, 116, 34, IDC_SAVENOW, g_font);
         cPage[4].add(hSaveNow);
         hReload = Mk(w, L"BUTTON", L"重新加载", BS_PUSHBUTTON | WS_TABSTOP,
-                     166, 296, 140, 34, IDC_RELOAD, g_font);
+                     142, 296, 116, 34, IDC_RELOAD, g_font);
         cPage[4].add(hReload);
-        hExport = Mk(w, L"BUTTON", L"导出固化版 exe…", BS_PUSHBUTTON | WS_TABSTOP,
-                     316, 296, 190, 34, IDC_EXPORT, g_font);
-        cPage[4].add(hExport);
-        hOpenDir = Mk(w, L"BUTTON", L"打开数据文件夹", BS_PUSHBUTTON | WS_TABSTOP,
-                      516, 296, 170, 34, IDC_OPENDIR, g_font);
+        hOpenDir = Mk(w, L"BUTTON", L"打开所在文件夹", BS_PUSHBUTTON | WS_TABSTOP,
+                      268, 296, 150, 34, IDC_OPENDIR, g_font);
         cPage[4].add(hOpenDir);
+        hExport = Mk(w, L"BUTTON", L"导出固化版 exe…", BS_PUSHBUTTON | WS_TABSTOP,
+                     428, 296, 210, 34, IDC_EXPORT, g_font);
+        cPage[4].add(hExport);
+        hExportLocked = Mk(w, L"BUTTON", L"导出固定版 exe…（锁超管）", BS_PUSHBUTTON | WS_TABSTOP,
+                           648, 296, 236, 34, IDC_EXPORTLOCKED, g_font);
+        cPage[4].add(hExportLocked);
         hAutoRun = Mk(w, L"BUTTON", L"开机自动启动", BS_AUTOCHECKBOX | WS_TABSTOP,
-                      16, 524, 260, 28, IDC_AUTORUN, g_font);
+                      16, 536, 260, 28, IDC_AUTORUN, g_font);
         cPage[4].add(hAutoRun);
         hTip4 = Mk(w, L"STATIC",
-                   L"关于「导出固化版」：\r\n"
-                   L"会把当前所有数据打包进一个 exe 里，生成一个自带数据的单文件程序。\r\n"
-                   L"把那个 exe 拷到别的电脑（或 U 盘）上，双击就能直接用，不需要再带数据文件。\r\n"
-                   L"首次运行固化版时，它会自动在同目录展开出数据文件，之后照常读写。\r\n"
+                   L"关于「固化版」与「固定版」：\r\n"
+                   L"· 固化版：将全部数据混淆封装进单个 exe 中，运行时绝不生成明文 txt（防学生偷看）；\r\n"
+                   L"  在管理界面修改权重/课表后会直接写回 exe 自身，目录中顶多保留 1 个 .bak 备份。\r\n"
+                   L"· 固定版：在固化版基础上，永久锁定当前超级管理员的账号和密码（完全不可更改，\r\n"
+                   L"  也无法被降级导出为非固定版）。导出前请先确认超管密码已是最终密码。\r\n"
                    L"\r\n"
-                   L"⚠ 学校电脑如果关机还原，请把 exe 放在还原范围之外的盘或 U 盘上，\r\n"
-                   L"   否则还原会连 exe 和数据一起还原掉。",
-                   SS_LEFT, 16, 344, 868, 170, IDC_TIP4, g_font);
+                   L"⚠ 学校电脑若 C 盘整盘还原，请把 exe 放在不还原的 D 盘或 U 盘上。",
+                   SS_LEFT, 16, 344, 868, 184, IDC_TIP4, g_font);
         cPage[4].add(hTip4);
     }
 
@@ -548,7 +551,7 @@ static std::wstring PendingButtons()
     case 0: if (FieldChanged(hWEdit)) return L"「应用到选中」"; break;
     case 1: if (FieldChanged(hSlots)) return L"「应用课表（含节次时间）」"; break;
     case 2: {
-        bool accounts = FieldChanged(hSu) || FieldChanged(hSp) || FieldChanged(hTeach);
+        bool accounts = (!g_superLocked && (FieldChanged(hSu) || FieldChanged(hSp))) || FieldChanged(hTeach);
         bool subjects = FieldChanged(hSubj);
         if (accounts && subjects) return L"「应用账号」和「应用科目」";
         if (accounts) return L"「应用账号」";
@@ -607,19 +610,36 @@ static void ShowPage(int p)
     }
     if (p == 2) {
         PutField(hSu, g_data.superUser);
-        PutField(hSp, g_data.superPass);
+        PutField(hSp, g_superLocked ? L"（固定版已锁定）" : g_data.superPass);
+        SendMessageW(hSu, EM_SETREADONLY, g_superLocked ? TRUE : FALSE, 0);
+        SendMessageW(hSp, EM_SETREADONLY, g_superLocked ? TRUE : FALSE, 0);
+        EnableWindow(hSu, g_superLocked ? FALSE : TRUE);
+        EnableWindow(hSp, g_superLocked ? FALSE : TRUE);
         PutField(hTeach, Data_SectionBody(L"teachers"));
         PutField(hSubj, Data_SectionBody(L"subjects"));
+        if (g_superLocked) {
+            SetText(hTip2,
+                    L"当前为「固定版」：超级管理员账号与密码已永久锁定，不可修改。\r\n"
+                    L"您仍可正常增删老师账号与科目；多科目用英文逗号隔开，例如：yuwen 123456 王老师 语文,通用");
+        }
     }
     if (p == 3) {
         PutField(hRoster, Data_SectionBody(L"roster"));
         SetText(hTip3, L"每行填写学号、姓名，可粘贴 Excel 两列或导入 CSV/TSV。\r\n应用会替换整份花名册；确认时可查看新的抽签范围。");
     }
     if (p == 4) {
-        std::wstring src = g_dataFromFile ? L"数据文件（实时读写）" : L"exe 内嵌快照（首次展开后转为数据文件）";
+        std::wstring src;
+        if (g_embeddedMode) {
+            src = g_superLocked
+                ? L"固定版（单文件内嵌混淆读写 · 不生成 txt · 超管账号密码已永久锁定）"
+                : L"固化版（单文件内嵌混淆读写 · 不生成 txt · 顶多保留 .bak）";
+        } else {
+            src = g_dataFromFile ? L"外部数据文件（实时读写，支持记事本热重载）"
+                                 : L"默认内存数据（待首次写入数据文件）";
+        }
         std::wstring info;
-        info += L"数据文件：" + g_dataPath + L"\r\n";
-        info += L"数据来源：" + src + L"\r\n";
+        info += (g_embeddedMode ? L"程序路径：" : L"数据文件：") + g_dataPath + L"\r\n";
+        info += L"运行模式：" + src + L"\r\n";
         const std::vector<int> pool = Data_DrawPool();
         info += L"参与抽签的学号：" + IntToW((int)pool.size()) + L" 个（";
         if (!pool.empty())
@@ -630,6 +650,7 @@ static void ShowPage(int p)
         info += L"花名册：" + IntToW((int)g_data.roster.size()) + L" 人\r\n";
         info += L"本机时间：" + NowText();
         SetText(hInfo, info);
+        EnableWindow(hExport, g_superLocked ? FALSE : TRUE);
         SendMessageW(hAutoRun, BM_SETCHECK,
                      Data_AutoStartIsOn() ? BST_CHECKED : BST_UNCHECKED, 0);
     }
@@ -719,7 +740,9 @@ static void EnterAdminView()
     if (g_lotteryAdmin) {
         who = L"当前登录：" + g_loginUser + L"（抽奖管理员 · 独立管理抽奖权重）";
     } else if (g_super) {
-        who = L"当前登录：" + g_loginUser + L"（超级管理员，可修改全部数据）";
+        who = L"当前登录：" + g_loginUser + (g_superLocked
+            ? L"（固定版超级管理员 · 账号密码已锁定）"
+            : L"（超级管理员，可修改全部数据）");
     } else {
         who = L"当前登录：" + (g_loginName.empty() ? g_loginUser : g_loginName) + L"（";
         for (size_t i = 0; i < g_mySubjects.size(); ++i) {
@@ -732,24 +755,24 @@ static void EnterAdminView()
 
     if (g_lotteryAdmin) {
         SetText(hWReset, L"抽奖权重全部重置为 1.0");
-        SetText(hWZero, L"选中学生设为 0（不参与抽奖）");
+        SetText(hWZero, L"选中学生重置为 1.0");
         SetText(hTip0,
                 L"抽奖权重说明（完全独立于课堂）\r\n"
-                L"1.0＝标准均等机会（默认全员 1.0）\r\n"
+                L"1.0＝标准均等机会（最低值）\r\n"
                 L"2.0＝本轮抽奖中概率翻倍\r\n"
-                L"0＝不参与抽奖模式\r\n"
+                L"权重范围：1.0 ～ 100.0（不得低于 1）\r\n"
                 L"\r\n"
                 L"抽奖模式拥有独立的已抽轮次与权重，\r\n"
                 L"不会影响或读取平时上课的各科加权。\r\n"
                 L"改完立刻生效并自动保存。");
     } else {
         SetText(hWReset, L"该科目全部重置为 1.0");
-        SetText(hWZero, L"选中学生设为 0（不抽他）");
+        SetText(hWZero, L"选中学生重置为 1.0");
         SetText(hTip0,
-                L"权重说明\r\n"
-                L"1.0＝标准机会\r\n"
-                L"2.0＝本轮里更早轮到他\r\n"
-                L"0＝这节课不抽他\r\n"
+                L"权重说明（不得低于 1.0）\r\n"
+                L"1.0＝标准均等机会（最低值）\r\n"
+                L"2.0＝本轮里抽中概率翻倍\r\n"
+                L"权重范围：1.0 ～ 100.0\r\n"
                 L"\r\n"
                 L"公平袋模式：名单里每人进袋\r\n"
                 L"1 张，轮空一圈才会重抽，\r\n"
@@ -1058,14 +1081,18 @@ static void ApplyTeachers()
 {
     std::wstring error;
     const bool subjectDraft = FieldChanged(hSubj);
-    if (!Data_UpdateAccounts(GetText(hSu), GetText(hSp), GetText(hTeach), &error)) {
+    const std::wstring su = g_superLocked ? g_data.superUser : GetText(hSu);
+    const std::wstring sp = g_superLocked ? g_data.superPass : GetText(hSp);
+    if (!Data_UpdateAccounts(su, sp, GetText(hTeach), &error)) {
         Feedback(L"账号未应用：" + error, hTip2);
         return;
     }
     g_loginUser = g_data.superUser;
-    SetText(hWho, L"当前登录：" + g_loginUser + L"（超级管理员，可修改全部数据）");
+    SetText(hWho, L"当前登录：" + g_loginUser + (g_superLocked
+        ? L"（固定版超级管理员 · 账号密码已锁定）"
+        : L"（超级管理员，可修改全部数据）"));
     PutField(hSu, g_data.superUser);
-    PutField(hSp, g_data.superPass);
+    PutField(hSp, g_superLocked ? L"（固定版已锁定）" : g_data.superPass);
     PutField(hTeach, Data_SectionBody(L"teachers"));
     if (!subjectDraft) PutField(hSubj, Data_SectionBody(L"subjects"));
     RefreshSubjectCombo();
@@ -1171,12 +1198,23 @@ static void ImportRosterFile()
     Feedback(L"已载入草稿，尚未应用。请核对有姓名的学号，再点「应用花名册」确认抽签范围。", hTip3);
 }
 
-static void ExportEmbedded()
+static void ExportEmbedded(bool lockSuper)
 {
+    if (g_superLocked) lockSuper = true;
+    if (lockSuper) {
+        std::wstring prompt =
+            L"即将导出「固定版 exe」：\r\n"
+            L"1) 单文件内嵌混淆存储，运行时绝不生成明文 txt（顶多保留 1 个 .bak）；\r\n"
+            L"2) 超级管理员账号（" + g_data.superUser + L"）和密码将被永久锁定，导出后完全不可更改。\r\n\r\n"
+            L"请确认当前超级管理员账号和密码已是最终设置，继续导出吗？";
+        if (MessageBoxW(g_admin, prompt.c_str(), L"确认导出固定版",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    }
+
     wchar_t path[MAX_PATH * 2];
     wcsncpy(path, (ExeDir() + L"\\").c_str(), MAX_PATH * 2 - 1);
     path[MAX_PATH * 2 - 1] = 0;
-    std::wstring def = L"抽学号浮窗-带数据.exe";
+    std::wstring def = lockSuper ? L"抽学号浮窗-固定版.exe" : L"抽学号浮窗-固化版.exe";
     size_t base = wcslen(path);
     if (base + def.size() < MAX_PATH * 2 - 1)
         wcsncpy(path + base, def.c_str(), def.size() + 1);
@@ -1188,7 +1226,8 @@ static void ExportEmbedded()
     ofn.lpstrFilter = L"可执行文件\0*.exe\0所有文件\0*.*\0\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH * 2;
-    ofn.lpstrTitle = L"导出固化版（自带数据的单文件 exe）";
+    ofn.lpstrTitle = lockSuper ? L"导出固定版（单文件 · 永久锁定超管账号密码）"
+                               : L"导出固化版（单文件 · 不生成 txt）";
     ofn.lpstrDefExt = L"exe";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) {
@@ -1197,8 +1236,11 @@ static void ExportEmbedded()
     }
     if (!g_authenticated || !g_super || !SaveChanges(L"数据已保存，正在导出", hTip4)) return;
     std::wstring err;
-    if (Embed_ExportWithData(path, err)) Feedback(L"导出成功：" + std::wstring(path), hTip4);
-    else Feedback(L"导出失败：" + err, hTip4);
+    if (Embed_ExportWithData(path, err, lockSuper)) {
+        Feedback((lockSuper ? L"固定版导出成功（超管已锁定）：" : L"固化版导出成功：") + std::wstring(path), hTip4);
+    } else {
+        Feedback(L"导出失败：" + err, hTip4);
+    }
 }
 
 /* ---------------- 窗口过程 ---------------- */
@@ -1259,11 +1301,11 @@ static void OnCommand(HWND w, int id, int code)
         if (code == BN_CLICKED) {
             double value;
             if (Data_ParseWeight(GetText(hWEdit), value)) ApplyWeight(value);
-            else { Status(L"未应用：请输入 0 到 100 之间的完整有效数值（0 表示不抽）。"); SetFocus(hWEdit); }
+            else { Status(L"未应用：请输入 1 到 100 之间的完整有效数值（权值不得低于 1）。"); SetFocus(hWEdit); }
         }
         break;
     case IDC_WZERO:
-        if (code == BN_CLICKED) ApplyWeight(0);
+        if (code == BN_CLICKED) ApplyWeight(1.0);
         break;
     case IDC_WRESET:
         if (code == BN_CLICKED) {
@@ -1309,7 +1351,7 @@ static void OnCommand(HWND w, int id, int code)
             if (g_dataDirty && MessageBoxW(w, L"重新加载将放弃内存中尚未写入文件的修改。继续吗？", L"重新加载", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
             if (Data_Load()) {
                 Data_Normalize();
-                g_dataFromFile = true;
+                g_dataFromFile = !g_embeddedMode;
                 EnterLoginView();
                 SetText(hLoginMsg, L"数据已重新加载，请重新登录");
             } else {
@@ -1319,7 +1361,8 @@ static void OnCommand(HWND w, int id, int code)
             }
         }
         break;
-    case IDC_EXPORT:   if (code == BN_CLICKED) ExportEmbedded(); break;
+    case IDC_EXPORT:       if (code == BN_CLICKED) ExportEmbedded(false); break;
+    case IDC_EXPORTLOCKED: if (code == BN_CLICKED) ExportEmbedded(true);  break;
     case IDC_OPENDIR:
         if (code == BN_CLICKED) {
             std::wstring p = g_dataPath;

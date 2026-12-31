@@ -17,10 +17,10 @@ static bool DrawCases()
     const std::wstring subject = L"数学";
     REQUIRE(Data_DrawPool().empty() && DrawStudent(subject) <= 0);
     REQUIRE(Data_UpdateSection(L"students", L"1 2 3 4"));
-    const std::wstring weights = L"数学 1 0.004\n数学 2 100\n数学 4 0";
+    const std::wstring weights = L"数学 1 1.004\n数学 2 100\n数学 4 2.5";
     REQUIRE(Data_UpdateSection(L"weights", weights));
     Data_ResetDraws();
-    const std::set<int> eligible{1, 2, 3};
+    const std::set<int> eligible{1, 2, 3, 4};
     std::set<int> external;
     for (int mode = 0; mode < 2; ++mode) {
         for (int round = 0; round < 3; ++round) {
@@ -41,14 +41,12 @@ static bool DrawCases()
     Data_BumpWrong(subject, 2);
     REQUIRE(SubjectWeight(subject, 2) >= 37.125 && SubjectWeight(subject, 2) <= 100.0);
 
-    REQUIRE(Data_UpdateSection(L"weights", L"数学 4 0"));
+    REQUIRE(Data_UpdateSection(L"students", L"1 2"));
+    REQUIRE(Data_UpdateSection(L"weights", L"数学 1 1.5"));
     Data_ResetDraws();
     int guard = DrawStudent(subject), target = DrawStudent(subject);
-    REQUIRE(eligible.count(guard) && eligible.count(target) && guard != target);
+    REQUIRE((guard == 1 || guard == 2) && (target == 1 || target == 2) && guard != target);
     Data_BumpWrong(subject, target);
-    for (int sid : eligible) {
-        if (sid != guard && sid != target) g_data.weights[subject][sid] = 0;
-    }
     REQUIRE(DrawStudent(subject) == target);
     Data_BumpWrong(subject, target);
     REQUIRE(DrawStudent(subject) == target);
@@ -57,9 +55,6 @@ static bool DrawCases()
     afterReset.insert(DrawStudent(subject));
     afterReset.insert(DrawStudent(subject));
     REQUIRE(afterReset.size() == 2 && afterReset.count(guard) && afterReset.count(target));
-    REQUIRE(Data_UpdateSection(L"weights", L"数学 1 0\n数学 2 0\n数学 3 0\n数学 4 0"));
-    external.clear();
-    REQUIRE(DrawStudent(subject) <= 0 && DrawStudent(subject, &external) <= 0);
     return true;
 }
 
@@ -105,15 +100,15 @@ static bool FieldCases()
     std::string disk;
     REQUIRE(TestReadBytes(g_dataPath, disk));
     double weight = -1;
-    const wchar_t *invalid[] = {L"", L"  ", L"word", L"1x", L"1 2", L"-0.1", L"100.01", L"nan", L"inf", L"1e9999"};
+    const wchar_t *invalid[] = {L"", L"  ", L"word", L"1x", L"1 2", L"-0.1", L"0", L"0.5", L"0.999", L"100.01", L"nan", L"inf", L"1e9999"};
     for (const wchar_t *input : invalid) REQUIRE(!Data_ParseWeight(input, weight));
-    REQUIRE(Data_ParseWeight(L"0", weight) && weight == 0.0);
+    REQUIRE(Data_ParseWeight(L"1", weight) && weight == 1.0);
     REQUIRE(Data_ParseWeight(L"100", weight) && weight == 100.0);
-    REQUIRE(Data_ParseWeight(L"0.004", weight) && weight == 0.004);
-    REQUIRE(Data_UpdateSection(L"weights", L"数学 1 0.004\n数学 2 12.345703125"));
+    REQUIRE(Data_ParseWeight(L"1.004", weight) && weight == 1.004);
+    REQUIRE(Data_UpdateSection(L"weights", L"数学 1 1.004\n数学 2 12.345703125"));
     std::wstring error;
-    REQUIRE(!Data_UpdateSection(L"weights", L"数学 1 0\n数学 2 1garbage", &error));
-    REQUIRE(!error.empty() && SubjectWeight(L"数学", 1) == 0.004 && SubjectWeight(L"数学", 2) == 12.345703125);
+    REQUIRE(!Data_UpdateSection(L"weights", L"数学 1 2\n数学 2 1garbage", &error));
+    REQUIRE(!error.empty() && SubjectWeight(L"数学", 1) == 1.004 && SubjectWeight(L"数学", 2) == 12.345703125);
 
     const std::wstring name = L"样本 A, \"甲\"";
     REQUIRE(Data_UpdateSection(L"roster", L"学号,姓名\r\n\"1\",\"样本 A, \"\"甲\"\"\"\r\n\"2\",\"样本 B\""));
@@ -150,7 +145,7 @@ static bool FieldCases()
     REQUIRE(Data_Load());
     REQUIRE(g_data.roster == roster && Data_SectionBody(L"teachers") == accepted);
     REQUIRE(g_data.superUser == L"testadmin" && g_data.superPass == L"adminpass888");
-    REQUIRE(SubjectWeight(L"数学", 1) == 0.004 && SubjectWeight(L"数学", 2) == 12.345703125);
+    REQUIRE(SubjectWeight(L"数学", 1) == 1.004 && SubjectWeight(L"数学", 2) == 12.345703125);
     return true;
 }
 

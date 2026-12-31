@@ -231,7 +231,7 @@ int main()
         it.iItem = 0;
         ListView_SetItem(lv, &it);
 
-        SetWindowTextW(GetDlgItem(w, IDC_WEDIT), L"0");
+        SetWindowTextW(GetDlgItem(w, IDC_WEDIT), L"2.5");
         Click(w, IDC_WAPPLY);
         Pump(200);
         P("       状态栏 = ", WText(GetDlgItem(w, IDC_STATUS)));
@@ -240,13 +240,13 @@ int main()
         ListView_GetItemText(lv, 0, 2, buf, 63);
         P("       第1行权重列 = ", buf);
         double displayed = -1;
-        CHECK(Data_ParseWeight(buf, displayed) && displayed == 0.0, "权重列刷新为零");
+        CHECK(Data_ParseWeight(buf, displayed) && fabs(displayed - 2.5) < 1e-9, "权重列刷新为 2.50");
 
         /* 重新读文件，确认真的写进去了 */
         g_data.weights.clear();
         CHECK(Data_Load(), "从磁盘重新加载");
-        CHECK(SubjectWeight(subject, 1) == 0.0,
-              "学号1 的权重 0 已落盘");
+        CHECK(fabs(SubjectWeight(subject, 1) - 2.5) < 1e-9,
+              "学号1 的权重 2.5 已落盘");
     }
 
     /* ---------------- 关窗 ---------------- */

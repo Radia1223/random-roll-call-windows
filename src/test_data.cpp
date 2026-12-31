@@ -62,14 +62,16 @@ int main()
     CHECK(st.size() > 100, "section [students] non-empty");
     CHECK(st.find(L"52") != std::wstring::npos, "section contains 52");
 
-    CHECK(Data_UpdateSection(L"weights", L"语文 36 3\r\n语文 7 0.5"),
+    CHECK(!Data_UpdateSection(L"weights", L"语文 7 0.5"), "weight < 1.0 rejected");
+    CHECK(!Data_UpdateSection(L"weights", L"语文 7 0"), "weight == 0 rejected");
+    CHECK(Data_UpdateSection(L"weights", L"语文 36 3\r\n语文 7 1.5"),
           "Data_UpdateSection(weights) ok");
     CHECK(fabs(SubjectWeight(L"语文", 36) - 3.0) < 1e-9, "语文/36 weight == 3");
-    CHECK(fabs(SubjectWeight(L"语文", 7) - 0.5) < 1e-9, "语文/7 weight == 0.5");
+    CHECK(fabs(SubjectWeight(L"语文", 7) - 1.5) < 1e-9, "语文/7 weight == 1.5");
     CHECK(fabs(SubjectWeight(L"语文", 1) - 1.0) < 1e-9, "语文/1 weight == 1 (default)");
-    /* 50 人 x1 + 3 + 0.5 = 53.5 */
-    CHECK(fabs(SubjectTotalWeight(L"语文") - 53.5) < 1e-9, "语文 total == 53.5");
-    CHECK(fabs(StudentProb(L"语文", 36) - 3.0 / 53.5) < 1e-12, "语文/36 prob == 3/53.5");
+    /* 50 人 x1 + 3 + 1.5 = 54.5 */
+    CHECK(fabs(SubjectTotalWeight(L"语文") - 54.5) < 1e-9, "语文 total == 54.5");
+    CHECK(fabs(StudentProb(L"语文", 36) - 3.0 / 54.5) < 1e-12, "语文/36 prob == 3/54.5");
 
     /* Data_UpdateSection 是「整节替换」语义：调用方必须提供完整内容。
        管理界面改单科权重走的是「改 g_data.weights + Data_Save()」，
@@ -88,38 +90,28 @@ int main()
     /* [4b] 管理界面真实保存路径：改内存里的单科权重，再整体落盘 */
     printf("\n[4b] 单科改权重（管理界面真实路径）\n");
     g_data.weights[L"语文"][36] = 3.0;
-    g_data.weights[L"数学"][7]  = 0.5;
+    g_data.weights[L"数学"][7]  = 1.5;
     CHECK(Data_Save(), "Data_Save ok");
     CHECK(fabs(SubjectWeight(L"语文", 36) - 3.0) < 1e-9, "语文/36 == 3");
-    CHECK(fabs(SubjectWeight(L"数学", 7) - 0.5) < 1e-9, "数学/7 == 0.5");
+    CHECK(fabs(SubjectWeight(L"数学", 7) - 1.5) < 1e-9, "数学/7 == 1.5");
     CHECK(fabs(SubjectWeight(L"数学", 36) - 8.0) < 1e-9,
           "改 语文/数学 时其它已有权重没被清掉");
 
-    /* ---------------- 5. 加权抽签：权重 0 永远不中 ---------------- */
+    /* ---------------- 5. 加权抽签（权值不得低于 1.0） ---------------- */
     printf("\n[5] 加权抽签\n");
-    CHECK(Data_UpdateSection(L"weights", L"物理 36 0"), "set 物理/36 = 0");
+    CHECK(Data_UpdateSection(L"weights", L"物理 36 2.5"), "set 物理/36 = 2.5");
     {
         std::set<int> eligible(g_data.students.begin(), g_data.students.end());
-        eligible.erase(36);
         for (int round = 0; round < 2; ++round) {
             std::set<int> seen;
             for (size_t pick = 0; pick < eligible.size(); ++pick) seen.insert(DrawStudent(L"物理"));
-            CHECK(seen == eligible, "物理每轮恰好覆盖所有正权重学号");
+            CHECK(seen == eligible, "物理每轮恰好覆盖所有学号");
         }
-        CHECK(fabs(SubjectTotalWeight(L"物理") - 51.0) < 1e-9, "物理 total == 51");
+        CHECK(fabs(SubjectTotalWeight(L"物理") - 53.5) < 1e-9, "物理 total == 53.5");
     }
     CHECK(Data_UpdateSection(L"weights", L"化学 36 4"), "set 化学/36 = 4");
     CHECK(fabs(StudentProb(L"化学", 36) - 4 * StudentProb(L"化学", 1)) < 1e-12,
           "化学/36 的初始抽取概率为化学/1 的四倍");
-    {
-        std::wstring body;
-        for (int i = 1; i <= 52; ++i) {
-            body += L"化学 " + IntToW(i) + L" 0";
-            if (i < 52) body += L"\r\n";
-        }
-        CHECK(Data_UpdateSection(L"weights", body), "化学全员权重设为零");
-        CHECK(DrawStudent(L"化学") <= 0, "全零时没有候选人");
-    }
 
     /* ---------------- 6. 花名册 ---------------- */
     printf("\n[6] 花名册\n");
@@ -154,7 +146,7 @@ int main()
     /* ---------------- 8. 落盘往返 ---------------- */
     printf("\n[8] 文件往返\n");
     g_data.weights[L"语文"][36] = 3.0;
-    g_data.weights[L"数学"][7]  = 0.5;
+    g_data.weights[L"数学"][7]  = 1.5;
     CHECK(Data_Save(), "Data_Save ok");
     {
         size_t nStu = g_data.students.size();
@@ -167,7 +159,7 @@ int main()
         CHECK(g_data.students.size() == nStu, "students survived round-trip");
         CHECK(StudentName(36) == s36 && s36 == L"张三", "roster survived round-trip");
         CHECK(fabs(SubjectWeight(L"语文", 36) - 3.0) < 1e-9, "语文/36 survived round-trip");
-        CHECK(fabs(SubjectWeight(L"数学", 7) - 0.5) < 1e-9, "数学/7 survived round-trip");
+        CHECK(fabs(SubjectWeight(L"数学", 7) - 1.5) < 1e-9, "数学/7 survived round-trip");
     }
 
     /* GBK 编码兜底 */
@@ -185,9 +177,12 @@ int main()
     printf("\n[9] 固化导出\n");
     {
         std::wstring err;
-        bool ok = Embed_ExportWithData(scratch.file(L"embedded.exe"), err);
-        if (!ok) printf("       导出失败: errlen=%d\n", (int)err.size());
-        CHECK(ok, "Embed_ExportWithData ok");
+        bool ok = Embed_ExportWithData(scratch.file(L"embedded.exe"), err, false);
+        if (!ok) printf("       导出固化版失败: errlen=%d\n", (int)err.size());
+        CHECK(ok, "Embed_ExportWithData(固化版) ok");
+        bool okLocked = Embed_ExportWithData(scratch.file(L"fixed.exe"), err, true);
+        if (!okLocked) printf("       导出固定版失败: errlen=%d\n", (int)err.size());
+        CHECK(okLocked, "Embed_ExportWithData(固定版) ok");
     }
 
     /* ---------------- 汇总 ---------------- */

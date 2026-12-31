@@ -75,8 +75,10 @@ struct AppData {
 
 /* ---------------- 运行时全局 ---------------- */
 extern AppData      g_data;
-extern std::wstring g_dataPath;     /* 正在使用的数据文件全路径 */
+extern std::wstring g_dataPath;     /* 正在使用的数据文件全路径（固化/固定版为 exe 路径） */
 extern bool         g_dataFromFile; /* true=来自数据文件 false=来自内嵌快照 */
+extern bool         g_embeddedMode; /* true=固化版/固定版单文件内嵌读写模式（不生成 txt） */
+extern bool         g_superLocked;  /* true=固定版（超级管理员账号与密码永久锁定不可更改） */
 extern bool         g_dataDirty;    /* 有未保存的改动 */
 extern bool         g_adminOpen;     /* 管理窗口是否打开（打开时浮窗暂停抢置顶） */
 extern std::wstring g_lastDataError; /* 最近一次数据加载/保存失败的具体原因 */
@@ -133,9 +135,9 @@ std::wstring SlotTimeText(int period);              /* "08:00-08:45" */
 std::wstring PeriodLabel(int period);                /* 0=早读，其余 第N节 */
 bool         IsSundayAfternoon();                   /* 特殊模式自动触发：周日下午 */
 
-/* ---------------- 内嵌数据（固化版） ---------------- */
-bool Embed_ReadInline(std::vector<char> &out);      /* 读自身尾部数据块 */
-bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err);
+/* ---------------- 内嵌数据（固化版 / 固定版） ---------------- */
+bool Embed_ReadInline(std::vector<char> &out);      /* 读自身尾部数据块（自动解码） */
+bool Embed_ExportWithData(const std::wstring &outPath, std::wstring &err, bool lockSuper = false);
 
 /* ---------------- 开机自动启动 ---------------- */
 bool Data_AutoStartSet(bool on);   /* true=写入注册表 Run 项；false=移除 */
