@@ -227,8 +227,9 @@ static Font       *g_fontSmall = NULL;
 static Font       *g_fontBall = NULL;
 static Font       *g_fontTiny = NULL;
 static Font       *g_fontName = NULL;     /* 抽中姓名：更大更醒目 */
-static Font       *g_fontGiant = NULL;      /* 抽奖大窗：抽中学号 */
+static Font       *g_fontGiant = NULL;      /* 抽奖大窗：揭晓学号 */
 static Font       *g_fontGiantGlow = NULL;  /* 抽奖大窗：学号光晕（更大更淡） */
+static Font       *g_fontRollNum = NULL;    /* 抽奖大窗：轮转期学号（防裁切） */
 static Font       *g_fontDualNum  = NULL;   /* 多框：学号 */
 static Font       *g_fontDualName = NULL;   /* 2~3框：姓名 */
 static Font       *g_fontCompact  = NULL;   /* 4框：紧凑学号姓名 */
@@ -240,8 +241,8 @@ static FontFamily *g_family = NULL;
 #define AUTO_HIDE_MS  300000    /* 结果显示后自动收起的默认时长（5 分钟），可由右键菜单修改 */
 #define TAP_SLOP      14        /* 判定为拖动的位移阈值（逻辑像素） */
 #define TOPMOST_MS    500       /* 周期性重申置顶的间隔（毫秒） */
-#define LOTTERY_REVEAL 1.65f    /* 滚动减速结束、揭晓中奖者时刻（秒） */
-#define LOTTERY_SEC    5.5f     /* 抽奖动画总时长（秒） */
+#define LOTTERY_REVEAL      1.65f   /* 滚动减速结束、揭晓中奖者时刻（秒） */
+#define LOTTERY_MIN_HOLD    10.0f   /* 揭晓后最短停留秒数（避免烟花未放完就关闭） */
 #define WRONG_STEP     1.0      /* 答错每次 + 权重 */
 #define WRONG_CAP      8.0      /* 答错权重封顶（不能太高） */
 static const float BIG_W = 600.0f, BIG_H = 440.0f;  /* 抽奖大窗逻辑尺寸 */
@@ -1319,8 +1320,10 @@ static void UpdateLotteryParticles(float dt)
     }
     const float drag = powf(0.24f, dt);   /* 空气阻力，让彩带先爆发再轻盈飘落 */
     const float grav = 220.0f * g_scale;
+    const float maxY = (float)g_H + S(40.0f);
     for (size_t i = 0; i < g_conf.size(); ++i) {
         Confetti &c = g_conf[i];
+        if (c.y > maxY) continue;         /* 落出画面后停止积分，避免长停留时坐标溢出 */
         c.vx *= drag;
         c.vy = c.vy * powf(0.55f, dt) + grav * dt;
         c.flipPhase += c.flipSpeed * dt;
@@ -1376,16 +1379,29 @@ static inline float EaseOutBack(float p)
 }
 static inline float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
+/* 抽奖页面自动关闭总时长（秒）：
+   g_hideMs == 0 时返回 0（永不自动关闭，直到点击关闭）；
+   g_hideMs > 0 时按「面板停留时间」停留，且揭晓后至少停留 LOTTERY_MIN_HOLD 秒。 */
+static float LotteryAutoCloseSec()
+{
+    if (g_hideMs == 0) return 0.0f;
+    float holdSec = (float)g_hideMs / 1000.0f;
+    if (holdSec < LOTTERY_MIN_HOLD) holdSec = LOTTERY_MIN_HOLD;
+    return LOTTERY_REVEAL + holdSec;
+}
+
 static void DrawLottery(Graphics &g)
 {
     const float t  = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
     const float cw = (float)g_W, ch = (float)g_H;
     const float cx = cw * 0.5f, cyCenter = ch * 0.49f;
+    const float autoCloseSec = LotteryAutoCloseSec();
 
-    /* 整体窗体淡入淡出（硬件合成级顺滑） */
+    /* 整体窗体淡入淡出（硬件合成级顺滑；不自动关闭时始终全不透明） */
     float winFade = 1.0f;
     if (t < 0.22f) winFade = (float)easeOut(Clamp01(t / 0.22f));
-    else if (t > LOTTERY_SEC - 0.35f) winFade = Clamp01((LOTTERY_SEC - t) / 0.35f);
+    else if (autoCloseSec > 0.0f && t > autoCloseSec - 0.35f)
+        winFade = Clamp01((autoCloseSec - t) / 0.35f);
     g_winAlpha = (BYTE)(int)(255.0f * winFade);
 
     const bool revealed = (t >= LOTTERY_REVEAL);
@@ -1543,7 +1559,8 @@ static void DrawLottery(Graphics &g)
         float wScale = 0.20f + 0.80f * fabsf(cosf(c.flipPhase));
         float rw = 4.2f * c.s * wScale;
         float rh = 4.2f * c.s * c.aspect;
-        int alpha = (t > LOTTERY_SEC - 0.8f) ? (int)(225.0f * Clamp01((LOTTERY_SEC - t) / 0.8f)) : 225;
+        int alpha = (rt > 3.6f) ? (int)(225.0f * Clamp01((4.6f - rt) / 1.0f)) : 225;
+        if (alpha <= 0) continue;
         SolidBrush cb(Color(alpha, c.r, c.g, c.b));
         GraphicsState s = g.Save();
         g.TranslateTransform(c.x, c.y);
@@ -1585,8 +1602,8 @@ static void DrawLottery(Graphics &g)
         if (idx >= totalSteps - 1 && totalSteps > 1) idx = totalSteps - 2;
         const int shownSid = (totalSteps > 0) ? g_lotteryRoll[idx] : g_result;
 
-        /* 双轨道能量环 */
-        const float ringR = S(96.0f);
+        /* 双轨道能量环（适当放大半径，让轮转数字与姓名完全舒展无任何遮挡） */
+        const float ringR = S(104.0f);
         RectF rr(cx - ringR, cyCenter - ringR, ringR * 2.0f, ringR * 2.0f);
         GraphicsPath orbBg;
         orbBg.AddEllipse(rr);
@@ -1616,17 +1633,19 @@ static void DrawLottery(Graphics &g)
         g.DrawArc(&arc1, orr, spinDeg, 78.0f);
         g.DrawArc(&arc1, orr, spinDeg + 180.0f, 78.0f);
 
-        /* 滚动中的学号 + 姓名 */
+        /* 滚动中的学号 + 姓名（使用 62px 专用字号 + 84px 高度绘制框，杜绝上下边缘被裁切） */
         if (shownSid > 0) {
-            SolidBrush nb(Color(240, 245, 250, 255));
-            RectF nr(cx - S(140.0f), cyCenter - S(48.0f), S(280.0f), S(68.0f));
-            g.DrawString(IntToW(shownSid).c_str(), -1, g_fontGiant, nr, &sf, &nb);
-
             std::wstring nm = StudentName(shownSid);
-            if (!nm.empty()) {
-                SolidBrush nmb(Color(195, 200, 222, 255));
+            SolidBrush nb(Color(245, 248, 252, 255));
+            if (nm.empty()) {
+                RectF nr(cx - S(130.0f), cyCenter - S(46.0f), S(260.0f), S(92.0f));
+                g.DrawString(IntToW(shownSid).c_str(), -1, g_fontRollNum, nr, &sf, &nb);
+            } else {
+                RectF nr(cx - S(130.0f), cyCenter - S(62.0f), S(260.0f), S(84.0f));
+                g.DrawString(IntToW(shownSid).c_str(), -1, g_fontRollNum, nr, &sf, &nb);
+                SolidBrush nmb(Color(210, 206, 228, 255));
                 g.DrawString(nm.c_str(), -1, g_fontName,
-                             RectF(cx - S(140.0f), cyCenter + S(26.0f), S(280.0f), S(34.0f)), &sf, &nmb);
+                             RectF(cx - S(130.0f), cyCenter + S(22.0f), S(260.0f), S(40.0f)), &sf, &nmb);
             }
         }
 
@@ -1714,10 +1733,10 @@ static void DrawLottery(Graphics &g)
             g.DrawString(L"★  恭 喜 以 上 同 学  ★", -1, g_fontSmall, br2, &sf, &btb);
         }
 
-        if (rt > 0.55f) {
-            float hp = Clamp01((rt - 0.55f) / 0.40f);
-            SolidBrush hint(Color((int)(125.0f * hp), 185, 200, 232));
-            g.DrawString(L"点击卡片任意处可提前关闭", -1, g_fontTiny,
+        if (rt > 0.35f) {
+            float hp = Clamp01((rt - 0.35f) / 0.35f);
+            SolidBrush hint(Color((int)(155.0f * hp), 195, 210, 238));
+            g.DrawString(L"点击卡片任意处关闭", -1, g_fontTiny,
                          RectF(card.X, card.GetBottom() - S(30.0f), card.Width, S(18.0f)), &sf, &hint);
         }
     } else if (g_result > 0) {
@@ -1748,16 +1767,16 @@ static void DrawLottery(Graphics &g)
 
         /* 柔光外晕 */
         SolidBrush halo(Color((int)(110.0f * rp), 255, 204, 108));
-        RectF haloR(cx - cw * 0.42f, numY - ch * 0.165f, cw * 0.84f, ch * 0.33f);
+        RectF haloR(cx - cw * 0.44f, numY - ch * 0.18f, cw * 0.88f, ch * 0.36f);
         g.DrawString(sidStr.c_str(), -1, g_fontGiantGlow, haloR, &sf, &halo);
 
         /* 立体投影 */
         SolidBrush shb(Color((int)(150.0f * rp), 6, 8, 22));
-        RectF shR(cx - cw * 0.42f, numY - ch * 0.14f + S(4.0f), cw * 0.84f, ch * 0.28f);
+        RectF shR(cx - cw * 0.44f, numY - ch * 0.16f + S(4.0f), cw * 0.88f, ch * 0.32f);
         g.DrawString(sidStr.c_str(), -1, g_fontGiant, shR, &sf, &shb);
 
         /* 纯白到香槟金渐变数字 */
-        RectF numR(cx - cw * 0.42f, numY - ch * 0.14f, cw * 0.84f, ch * 0.28f);
+        RectF numR(cx - cw * 0.44f, numY - ch * 0.16f, cw * 0.88f, ch * 0.32f);
         LinearGradientBrush nb(PointF(cx, numR.Y + S(12.0f)), PointF(cx, numR.GetBottom() - S(12.0f)),
                                Color(255, 255, 255, 255), Color(255, 255, 224, 152));
         g.DrawString(sidStr.c_str(), -1, g_fontGiant, numR, &sf, &nb);
@@ -1798,13 +1817,28 @@ static void DrawLottery(Graphics &g)
             g.DrawString(L"★  恭 喜 抽 中  ★", -1, g_fontSmall, br2, &sf, &btb);
         }
 
-        /* 揭晓后轻提示：支持点击卡片提前关闭 */
-        if (rt > 0.55f) {
-            float hp = Clamp01((rt - 0.55f) / 0.40f);
-            SolidBrush hint(Color((int)(125.0f * hp), 185, 200, 232));
-            g.DrawString(L"点击卡片任意处可提前关闭", -1, g_fontTiny,
+        /* 揭晓后轻提示：点击卡片任意处关闭 */
+        if (rt > 0.35f) {
+            float hp = Clamp01((rt - 0.35f) / 0.35f);
+            SolidBrush hint(Color((int)(155.0f * hp), 195, 210, 238));
+            g.DrawString(L"点击卡片任意处关闭", -1, g_fontTiny,
                          RectF(card.X, card.GetBottom() - S(30.0f), card.Width, S(18.0f)), &sf, &hint);
         }
+    }
+
+    /* 揭晓后在卡片右上角显示关闭按钮 × */
+    if (revealed && rt > 0.15f) {
+        float cpAlpha = Clamp01((rt - 0.15f) / 0.25f);
+        float csz = S(26.0f);
+        RectF cr(card.GetRight() - csz - S(14.0f), card.Y + S(14.0f), csz, csz);
+        GraphicsPath cp;
+        GetRoundRect(cp, cr, csz * 0.5f);
+        SolidBrush cbg(Color((int)(72.0f * cpAlpha), 255, 255, 255));
+        g.FillPath(&cbg, &cp);
+        Pen cbd(Color((int)(95.0f * cpAlpha), 255, 235, 195), S(1.0f));
+        g.DrawPath(&cbd, &cp);
+        SolidBrush cxt(Color((int)(235.0f * cpAlpha), 245, 248, 255));
+        g.DrawString(L"×", -1, g_fontSmall, cr, &sf, &cxt);
     }
 
     g.ResetClip();
@@ -2502,16 +2536,24 @@ static void OnFrame()
         g_spin += SPIN_STEP;
         if (g_spin > 6.2831853f) g_spin -= 6.2831853f;
         changed = true;
-        if (GetTickCount() - g_drawStart >= DRAW_MS) {   /* 原 sleep(1) */
+        /* 抽奖大窗自带 1.65s 滚动减速动画，点球后直接弹出大窗，不再在侧边干等 1 秒 */
+        const DWORD waitMs = g_lotteryMode ? 0u : (DWORD)DRAW_MS;
+        if (GetTickCount() - g_drawStart >= waitMs) {
             FinishDraw();
             changed = true;
         }
     }
-    /* 抽奖动画进行中：推进粒子，到时退出大窗 */
+    /* 抽奖动画进行中：推进粒子，并按「面板停留时间」决定自动关闭（0=不自动关，点击随时关） */
     if (g_lotteryAnim) {
         UpdateLotteryParticles(dt);
-        float lt = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
-        if (lt > LOTTERY_SEC) { ExitLottery(); ClampPos(); ClosePanel(); PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0); }
+        const float autoCloseSec = LotteryAutoCloseSec();
+        const float lt = (float)(GetTickCount() - g_lotteryStart) / 1000.0f;
+        if (autoCloseSec > 0.0f && lt > autoCloseSec) {
+            ExitLottery();
+            ClampPos();
+            ClosePanel();
+            PostMessage(g_hwnd, WM_RESTORE_FOCUS, 0, 0);
+        }
         changed = true;
     }
     /* 各张卡片彼此独立计时：哪张先到 g_hideMs，就只自动收起哪一张，不影响其它卡片 */
@@ -3421,6 +3463,7 @@ static void FreeFloatFonts()
     delete g_fontName;      g_fontName = NULL;
     delete g_fontGiant;     g_fontGiant = NULL;
     delete g_fontGiantGlow; g_fontGiantGlow = NULL;
+    delete g_fontRollNum;   g_fontRollNum = NULL;
     delete g_fontDualNum;   g_fontDualNum = NULL;
     delete g_fontDualName;  g_fontDualName = NULL;
     delete g_fontCompact;   g_fontCompact = NULL;
@@ -3457,12 +3500,13 @@ static bool TryFloatFonts(FontFamily *family)
     g_fontName      = MakeFloatFont(26.0f, bold);
     g_fontGiant     = MakeFloatFont(96.0f, bold);
     g_fontGiantGlow = MakeFloatFont(112.0f, bold);
+    g_fontRollNum   = MakeFloatFont(62.0f, bold);
     g_fontDualNum   = MakeFloatFont(21.0f, bold);
     g_fontDualName  = MakeFloatFont(16.5f, bold);
     g_fontCompact   = MakeFloatFont(14.5f, bold);
     g_fontDualTiny  = MakeFloatFont(10.5f);
     if (g_fontBig && g_fontSmall && g_fontBall && g_fontTiny && g_fontName &&
-        g_fontGiant && g_fontGiantGlow && g_fontDualNum && g_fontDualName && g_fontCompact && g_fontDualTiny) return true;
+        g_fontGiant && g_fontGiantGlow && g_fontRollNum && g_fontDualNum && g_fontDualName && g_fontCompact && g_fontDualTiny) return true;
     FreeFloatFonts();
     return false;
 }
